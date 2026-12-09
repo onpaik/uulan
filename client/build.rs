@@ -24,9 +24,16 @@ fn main() {
     println!("cargo:rerun-if-changed={}", pkg.join("Package.swift").display());
     println!("cargo:rerun-if-changed={}", pkg.join("Sources").display());
 
+    // 按 Rust 目标架构决定 Swift 构建架构，支持在 Intel Mac 上直接交叉编译 arm64 版本
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let (swift_arch, swift_triple_dir) = match target_arch.as_str() {
+        "aarch64" => ("arm64", "arm64-apple-macosx"),
+        _ => ("x86_64", "x86_64-apple-macosx"),
+    };
+
     // Always an optimized Swift build: the host's packetizer / pacing run in it.
     let status = Command::new("swift")
-        .args(["build", "-c", "release", "--product", "UulanMac", "--package-path"])
+        .args(["build", "-c", "release", "--arch", swift_arch, "--product", "UulanMac", "--package-path"])
         .arg(&pkg)
         // cargo's own variables confuse swift's clang invocations.
         .env_remove("CC")
@@ -35,11 +42,18 @@ fn main() {
         .status()
         .expect("running `swift build` (Xcode or the Command Line Tools must be installed)");
     assert!(status.success(), "swift build failed");
-    println!("cargo:rustc-link-search=native={}", pkg.join(".build/release").display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        pkg.join(".build").join(swift_triple_dir).join("release").display()
+    );
     println!("cargo:rustc-link-lib=static=UulanMac");
 
     // The Swift runtime: system copies in /usr/lib/swift, toolchain back-deploy libs next to them.
-    let info = Command::new("swift").arg("-print-target-info").output().expect("swift -print-target-info");
+    let swift_target = format!("{swift_arch}-apple-macosx14.0");
+    let info = Command::new("swift")
+        .args(["-target", &swift_target, "-print-target-info"])
+        .output()
+        .expect("swift -print-target-info");
     let info: serde_json::Value = serde_json::from_slice(&info.stdout).expect("target info JSON");
     if let Some(paths) = info["paths"]["runtimeLibraryPaths"].as_array() {
         for p in paths.iter().filter_map(|p| p.as_str()) {
