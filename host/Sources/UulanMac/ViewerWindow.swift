@@ -203,7 +203,12 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var shapes: [UInt32: (hotX: Int, hotY: Int, image: CGImage)] = [:]
     private var cursorId: UInt32?
     private var pressed = Set<UInt16>()
+    /// 命中“仅控制端响应的快捷键”后放行给本机的按键，确保其 keyUp 也一并放行而不发给被控端。
+    private var passthroughKeys = Set<UInt16>()
+    private var localShortcuts: [ViewerLocalShortcut] = []
     private var monitor: Any?
+    private var keyTap: CFMachPort?
+    private var keyTapSource: CFRunLoopSource?
     private var appObservers: [NSObjectProtocol] = []
     private var workspaceObserver: NSObjectProtocol?
     private var viewportWork: DispatchWorkItem?
@@ -371,12 +376,15 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             window.zoom(nil)
         }
 
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] e in
-            guard let self, !self.closed, !self.menuOpen, e.window === self.window, self.window.isKeyWindow else { return e }
-            return self.handleKey(e) ? nil : e
+        if !installKeyTap() {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] e in
+                guard let self, !self.closed, !self.menuOpen, e.window === self.window, self.window.isKeyWindow else { return e }
+                return self.handleKey(e) ? nil : e
+            }
         }
         let nc = NotificationCenter.default
         appObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.passthroughKeys.removeAll()
             self?.releaseKeys()
             self?.unlockMouse()
         })
@@ -408,6 +416,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         showToolbar = model.showToolbar
         edgePos = model.edgePos
         swapCmdCtrl = model.swapCtrlCmd
+        localShortcuts = model.localShortcuts
         toolbarController.update(model: model)
         view.edgeChrome.update(model: model, statsText: lastStatsText)
         updateChromeVisibility()
@@ -417,6 +426,13 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func showToast(_ text: String) {
         guard !closed else { return }
         view.toastView.show(text)
+    }
+
+    /// 会话运行期间实时更新“仅控制端响应的快捷键”列表。
+    func updateLocalShortcuts(json: String) {
+        guard !closed, let list = ViewerLocalShortcut.parseList(json: json) else { return }
+        localShortcuts = list
+        log("viewer: updated local shortcuts (\(list.count) item(s))")
     }
 
     /// The batches under way (files::Transfers::to_json from Rust) for the transfer bar.
@@ -935,6 +951,67 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     // MARK: input
 
+    /// 安装全局键盘 EventTap，使 Cmd+Space / Cmd+Tab / Ctrl+Space 等系统快捷键
+    /// 在远程窗口获得焦点时直接穿透到被控端（需要本机开启“辅助功能”权限）。
+    private func installKeyTap() -> Bool {
+        guard keyTap == nil else { return true }
+        let mask =
+            CGEventMask(1 << CGEventType.keyDown.rawValue) |
+            CGEventMask(1 << CGEventType.keyUp.rawValue) |
+            CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: viewerKeyTapCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            log("viewer: global keyboard tap unavailable (grant Accessibility permission to forward system shortcuts like Cmd+Space)")
+            return false
+        }
+        let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        keyTap = tap
+        keyTapSource = src
+        if let m = monitor {
+            NSEvent.removeMonitor(m)
+            monitor = nil
+        }
+        log("viewer: global keyboard tap active (system shortcuts forwarded while focused)")
+        return true
+    }
+
+    private func removeKeyTap() {
+        if let tap = keyTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let src = keyTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        }
+        keyTap = nil
+        keyTapSource = nil
+    }
+
+    fileprivate func handleKeyTap(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = keyTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return false
+        }
+        guard !closed, !menuOpen, NSApp.isActive, window.isKeyWindow else { return false }
+        // 忽略本进程自己注入的事件，防止回环
+        if event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) { return false }
+        guard let e = NSEvent(cgEvent: event) else { return false }
+        if type == .flagsChanged {
+            _ = handleKey(e)
+            // Caps Lock 吞掉避免误切本机输入法；其余修饰键放行给系统保持修饰状态同步且不粘键
+            return e.keyCode == 0x39
+        }
+        return handleKey(e)
+    }
+
     private func handleKey(_ e: NSEvent) -> Bool {
         switch e.type {
         case .flagsChanged:
@@ -948,6 +1025,26 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             return true
         case .keyDown:
             if hotkey(e) { return true }
+            if isLocalShortcut(e) {
+                let mods = e.modifierFlags.intersection([.control, .option, .shift, .command])
+                // ⌘Q 留在控制端时，等同于点击“断开”（只关闭远程桌面，不退出整个 uulan 程序）
+                if e.keyCode == 0x0C && mods == [.command] {
+                    if !e.isARepeat {
+                        releaseKeys()
+                        swallowed.insert(e.keyCode)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, !self.closed else { return }
+                            self.emitCommand(1701)
+                        }
+                    }
+                    return true
+                }
+                if !e.isARepeat {
+                    releaseKeys()
+                    passthroughKeys.insert(e.keyCode)
+                }
+                return false
+            }
             if session.info.fileClipBidir {
                 if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.toScancode[e.keyCode],
                    session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) {
@@ -964,6 +1061,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: true, isRepeat: e.isARepeat) }
             return true
         case .keyUp:
+            if passthroughKeys.remove(e.keyCode) != nil { return false }
             if swallowed.remove(e.keyCode) != nil { return true }
             if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: false) }
             return true
@@ -1041,6 +1139,21 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
+    /// 检查当前按键是否命中“仅控制端响应的快捷键”列表。
+    private func isLocalShortcut(_ e: NSEvent) -> Bool {
+        let mods = e.modifierFlags.intersection([.control, .option, .shift, .command])
+        for sc in localShortcuts {
+            guard sc.keyCode == e.keyCode else { continue }
+            var want: NSEvent.ModifierFlags = []
+            if sc.ctrl { want.insert(.control) }
+            if sc.alt { want.insert(.option) }
+            if sc.shift { want.insert(.shift) }
+            if sc.cmd { want.insert(.command) }
+            if mods == want { return true }
+        }
+        return false
+    }
+
     /// Control+Option+Shift + F / G / O / T / S / M / Q stay on this Mac (same 7 hotkeys as Windows).
     private func hotkey(_ e: NSEvent) -> Bool {
         guard e.modifierFlags.intersection([.control, .option, .shift, .command]) == [.control, .option, .shift] else { return false }
@@ -1057,11 +1170,16 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
         guard !e.isARepeat else { return true }
         releaseKeys()
+        swallowed.insert(e.keyCode)
         if let id = cmdId {
-            if id == 0 {
-                openFullMenu()
-            } else {
-                emitCommand(id)
+            // 异步派发，避免在 CGEventTap 回调中同步阻塞（如打开模态 NSMenu）
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closed else { return }
+                if id == 0 {
+                    self.openFullMenu()
+                } else {
+                    self.emitCommand(id)
+                }
             }
         }
         return true
@@ -1273,11 +1391,13 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        if keyTap == nil { _ = installKeyTap() }
         if gameMode && !menuOpen { lockMouse() }
         clipboard?.checkNow()
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        passthroughKeys.removeAll()
         releaseKeys()
         unlockMouse()
     }
@@ -1294,6 +1414,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         if let s = window.attachedSheet { window.endSheet(s) }
         reconnectCoordinator.cancel()
         unlockMouse()
+        removeKeyTap()
         if let m = monitor { NSEvent.removeMonitor(m) }
         monitor = nil
         for o in appObservers { NotificationCenter.default.removeObserver(o) }
@@ -1323,6 +1444,19 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     deinit {
+        removeKeyTap()
         unlockMouse()
     }
+}
+
+/// 全局键盘事件回调：在远程窗口激活时优先拦截系统快捷键（如 Cmd+Space / Cmd+Tab）。
+private func viewerKeyTapCallback(
+    _: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let refcon else { return Unmanaged.passUnretained(event) }
+    let vc = Unmanaged<ViewerController>.fromOpaque(refcon).takeUnretainedValue()
+    return vc.handleKeyTap(type, event) ? nil : Unmanaged.passUnretained(event)
 }

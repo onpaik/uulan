@@ -40,6 +40,124 @@ public struct ViewerDisplayTab: Equatable {
     }
 }
 
+/// 远控时仅在控制端本地响应的快捷键（不会发送到被控端）。
+public struct ViewerLocalShortcut: Equatable {
+    public let ctrl: Bool
+    public let alt: Bool
+    public let shift: Bool
+    public let cmd: Bool
+    public let key: String
+    public let keyCode: UInt16
+
+    public init(ctrl: Bool, alt: Bool, shift: Bool, cmd: Bool, key: String, keyCode: UInt16) {
+        self.ctrl = ctrl
+        self.alt = alt
+        self.shift = shift
+        self.cmd = cmd
+        self.key = key
+        self.keyCode = keyCode
+    }
+
+    /// 统一小写键名 -> macOS 硬件虚拟键码（kVK_*）。
+    public static func macKeyCode(for key: String) -> UInt16? {
+        switch key.lowercased() {
+        case "a": return 0x00
+        case "s": return 0x01
+        case "d": return 0x02
+        case "f": return 0x03
+        case "h": return 0x04
+        case "g": return 0x05
+        case "z": return 0x06
+        case "x": return 0x07
+        case "c": return 0x08
+        case "v": return 0x09
+        case "b": return 0x0B
+        case "q": return 0x0C
+        case "w": return 0x0D
+        case "e": return 0x0E
+        case "r": return 0x0F
+        case "y": return 0x10
+        case "t": return 0x11
+        case "1": return 0x12
+        case "2": return 0x13
+        case "3": return 0x14
+        case "4": return 0x15
+        case "6": return 0x16
+        case "5": return 0x17
+        case "=": return 0x18
+        case "9": return 0x19
+        case "7": return 0x1A
+        case "-": return 0x1B
+        case "8": return 0x1C
+        case "0": return 0x1D
+        case "]": return 0x1E
+        case "o": return 0x1F
+        case "u": return 0x20
+        case "[": return 0x21
+        case "i": return 0x22
+        case "p": return 0x23
+        case "enter": return 0x24
+        case "l": return 0x25
+        case "j": return 0x26
+        case "'": return 0x27
+        case "k": return 0x28
+        case ";": return 0x29
+        case "\\": return 0x2A
+        case ",": return 0x2B
+        case "/": return 0x2C
+        case "n": return 0x2D
+        case "m": return 0x2E
+        case ".": return 0x2F
+        case "tab": return 0x30
+        case "space": return 0x31
+        case "`": return 0x32
+        case "backspace": return 0x33
+        case "escape": return 0x35
+        case "f5": return 0x60
+        case "f6": return 0x61
+        case "f7": return 0x62
+        case "f3": return 0x63
+        case "f8": return 0x64
+        case "f9": return 0x65
+        case "f11": return 0x67
+        case "f10": return 0x6D
+        case "f12": return 0x6F
+        case "home": return 0x73
+        case "pageup": return 0x74
+        case "delete": return 0x75
+        case "f4": return 0x76
+        case "end": return 0x77
+        case "f2": return 0x78
+        case "pagedown": return 0x79
+        case "f1": return 0x7A
+        case "left": return 0x7B
+        case "right": return 0x7C
+        case "down": return 0x7D
+        case "up": return 0x7E
+        default: return nil
+        }
+    }
+
+    public static func parseList(_ arr: [[String: Any]]) -> [ViewerLocalShortcut] {
+        arr.compactMap { d in
+            guard let key = d["key"] as? String, let kc = macKeyCode(for: key) else { return nil }
+            let ctrl = (d["ctrl"] as? Bool) ?? false
+            let alt = (d["alt"] as? Bool) ?? false
+            let shift = (d["shift"] as? Bool) ?? false
+            let cmd = (d["cmd"] as? Bool) ?? false
+            guard ctrl || alt || shift || cmd else { return nil }
+            return ViewerLocalShortcut(ctrl: ctrl, alt: alt, shift: shift, cmd: cmd, key: key.lowercased(), keyCode: kc)
+        }
+    }
+
+    public static func parseList(json: String) -> [ViewerLocalShortcut]? {
+        guard let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]] else {
+            return nil
+        }
+        return parseList(arr)
+    }
+}
+
 public struct ViewerUIModel {
     public var menus: [String: [ViewerMenuEntry]] = [:]
     public var toolbar: [ViewerToolDef] = []
@@ -49,6 +167,7 @@ public struct ViewerUIModel {
     public var showToolbar: Bool = true
     public var edgePos: CGFloat = 0.5
     public var swapCtrlCmd: Bool = false
+    public var localShortcuts: [ViewerLocalShortcut] = []
 
     public init() {}
 
@@ -89,6 +208,9 @@ public struct ViewerUIModel {
             m.edgePos = CGFloat(max(0.0, min(1.0, n.doubleValue)))
         }
         if let b = obj["swap_ctrl_cmd"] as? Bool { m.swapCtrlCmd = b }
+        if let arr = obj["local_shortcuts"] as? [[String: Any]] {
+            m.localShortcuts = ViewerLocalShortcut.parseList(arr)
+        }
         return m
     }
 

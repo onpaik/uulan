@@ -892,6 +892,7 @@ pub fn ui_json(st: &State) -> Value {
         "show_toolbar": s.show_toolbar,
         "edge_pos": s.edge_pos,
         "swap_ctrl_cmd": s.swap_ctrl_cmd && st.swap_applies(),
+        "local_shortcuts": s.local_shortcuts,
     })
 }
 

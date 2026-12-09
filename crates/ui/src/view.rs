@@ -16,7 +16,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
+use uulan_core::config::{
+    default_local_shortcuts, local_shortcuts_json, Appearance, CodecPref, LocalShortcut, Quality, Resolution, FPS_CHOICES,
+};
 use uulan_core::discovery::Found;
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -91,6 +93,11 @@ pub struct MainView {
     /// We minimized this window for a session and should bring it back when it ends.
     minimized_for_session: bool,
     seen_epoch: u64,
+    /// 正在编辑或新增的“仅控制端响应的快捷键”：None=未编辑，Some(None)=新增，Some(Some(ix))=编辑第 ix 条。
+    editing_shortcut: Option<Option<usize>>,
+    shortcut_draft: LocalShortcut,
+    shortcut_focus: FocusHandle,
+    shortcut_error: Option<&'static str>,
     _subs: Vec<Subscription>,
 }
 
@@ -243,6 +250,10 @@ impl MainView {
             host_pw_error: None,
             minimized_for_session: false,
             seen_epoch: 0,
+            editing_shortcut: None,
+            shortcut_draft: LocalShortcut { ctrl: false, alt: false, shift: false, cmd: false, key: String::new() },
+            shortcut_focus: cx.focus_handle(),
+            shortcut_error: None,
             _subs: subs,
         };
         // Preselect the most recent device.
@@ -1364,6 +1375,7 @@ impl MainView {
                         .child(privacy_img),
                 ),
             )
+            .when(cfg!(target_os = "macos"), |v| v.child(self.local_shortcuts_section(&theme, cx)))
             .child(
                 v_flex().gap_2().child(section("程序", &theme)).child(
                     group(&theme)
@@ -1387,6 +1399,339 @@ impl MainView {
                         )),
                 ),
             )
+            .into_any_element()
+    }
+
+    /// 将当前“仅控制端响应的快捷键”落盘，并实时推送给正在运行的远程会话窗口。
+    fn sync_local_shortcuts(&self, cx: &mut Context<Self>) {
+        let (cmd_fn, payload) = {
+            let s = self.state.read(cx);
+            s.save();
+            (
+                s.platform.session_command.clone(),
+                format!("local_shortcuts:{}", local_shortcuts_json(&s.cfg.settings.local_shortcuts)),
+            )
+        };
+        if let Some(f) = cmd_fn {
+            f(&payload);
+        }
+    }
+
+    fn start_add_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_shortcut = Some(None);
+        self.shortcut_draft = LocalShortcut { ctrl: false, alt: false, shift: false, cmd: false, key: String::new() };
+        self.shortcut_error = None;
+        window.focus(&self.shortcut_focus, cx);
+        cx.notify();
+    }
+
+    fn start_edit_shortcut(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.state.read(cx).cfg.settings.local_shortcuts.get(ix).cloned();
+        if let Some(sc) = existing {
+            self.editing_shortcut = Some(Some(ix));
+            self.shortcut_draft = sc;
+            self.shortcut_error = None;
+            window.focus(&self.shortcut_focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel_edit_shortcut(&mut self, cx: &mut Context<Self>) {
+        self.editing_shortcut = None;
+        self.shortcut_error = None;
+        cx.notify();
+    }
+
+    fn save_shortcut(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.editing_shortcut else { return };
+        if !self.shortcut_draft.has_modifier() {
+            self.shortcut_error = Some("请至少选择一个修饰键（⌃ ⌥ ⇧ ⌘）");
+            cx.notify();
+            return;
+        }
+        let Some(norm_key) = LocalShortcut::normalize_key(&self.shortcut_draft.key) else {
+            self.shortcut_error = Some("请按下或选择一个主键（如 ←、→、Q、Space 等）");
+            cx.notify();
+            return;
+        };
+        let mut sc = self.shortcut_draft.clone();
+        sc.key = norm_key;
+        let duplicate = {
+            let list = &self.state.read(cx).cfg.settings.local_shortcuts;
+            list.iter().enumerate().any(|(i, item)| Some(i) != target && item == &sc)
+        };
+        if duplicate {
+            self.shortcut_error = Some("该快捷键已存在于列表中");
+            cx.notify();
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            let list = &mut s.cfg.settings.local_shortcuts;
+            match target {
+                Some(ix) if ix < list.len() => list[ix] = sc,
+                _ => list.push(sc),
+            }
+            cx.notify();
+        });
+        self.sync_local_shortcuts(cx);
+        self.editing_shortcut = None;
+        self.shortcut_error = None;
+        cx.notify();
+    }
+
+    fn delete_shortcut(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            let list = &mut s.cfg.settings.local_shortcuts;
+            if ix < list.len() {
+                list.remove(ix);
+                cx.notify();
+            }
+        });
+        if self.editing_shortcut == Some(Some(ix)) {
+            self.editing_shortcut = None;
+            self.shortcut_error = None;
+        }
+        self.sync_local_shortcuts(cx);
+        cx.notify();
+    }
+
+    fn reset_local_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.cfg.settings.local_shortcuts = default_local_shortcuts();
+            cx.notify();
+        });
+        self.editing_shortcut = None;
+        self.shortcut_error = None;
+        self.sync_local_shortcuts(cx);
+        cx.notify();
+    }
+
+    fn on_shortcut_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.editing_shortcut.is_none() {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = &ks.modifiers;
+        let any_mod = m.control || m.alt || m.shift || m.platform;
+        if ks.key == "escape" && !any_mod {
+            self.cancel_edit_shortcut(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(norm) = LocalShortcut::normalize_key(&ks.key) else {
+            return;
+        };
+        if any_mod {
+            self.shortcut_draft.ctrl = m.control;
+            self.shortcut_draft.alt = m.alt;
+            self.shortcut_draft.shift = m.shift;
+            self.shortcut_draft.cmd = m.platform;
+        }
+        self.shortcut_draft.key = norm;
+        self.shortcut_error = None;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// “设置 → 仅控制端响应的快捷键” 卡片（实时生效，无需重连）。
+    fn local_shortcuts_section(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let list = self.state.read(cx).cfg.settings.local_shortcuts.clone();
+        let editing = self.editing_shortcut;
+        let mut card = group(theme);
+
+        if list.is_empty() && editing.is_none() {
+            card = card.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("暂无控制端快捷键，当前远控时所有系统快捷键均发送到被控端。"),
+            );
+        }
+
+        for (i, sc) in list.iter().enumerate() {
+            if editing == Some(Some(i)) {
+                card = card.child(self.local_shortcut_editor(i == 0, theme, cx));
+                continue;
+            }
+            let caps = sc.key_caps();
+            let hint = sc.hint();
+            card = card.child(
+                h_flex()
+                    .px_4()
+                    .py_2p5()
+                    .gap_3()
+                    .justify_between()
+                    .items_center()
+                    .when(i > 0, |d| d.border_t_1().border_color(theme.border))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(h_flex().gap_1p5().children(caps.into_iter().map(|c| shortcut_cap(c, theme))))
+                            .children(hint.map(|h| div().text_xs().text_color(theme.muted_foreground).child(h))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(("sc-edit", i))
+                                    .outline()
+                                    .xsmall()
+                                    .label("编辑")
+                                    .on_click(cx.listener(move |this, _, window, cx| this.start_edit_shortcut(i, window, cx))),
+                            )
+                            .child(
+                                Button::new(("sc-del", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("删除")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.delete_shortcut(i, cx))),
+                            ),
+                    ),
+            );
+        }
+
+        if editing == Some(None) {
+            card = card.child(self.local_shortcut_editor(list.is_empty(), theme, cx));
+        } else {
+            card = card.child(
+                h_flex()
+                    .px_4()
+                    .py_2p5()
+                    .justify_between()
+                    .items_center()
+                    .when(!list.is_empty() || editing.is_some(), |d| d.border_t_1().border_color(theme.border))
+                    .child(
+                        Button::new("sc-reset")
+                            .ghost()
+                            .xsmall()
+                            .label("恢复默认")
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_local_shortcuts(cx))),
+                    )
+                    .child(
+                        Button::new("sc-add")
+                            .outline()
+                            .small()
+                            .label("添加控制端快捷键")
+                            .on_click(cx.listener(|this, _, window, cx| this.start_add_shortcut(window, cx))),
+                    ),
+            );
+        }
+
+        v_flex()
+            .gap_2()
+            .child(section_with_hint(
+                "仅控制端响应的快捷键",
+                "远控时按下以下快捷键，仅在控制端本地响应，不会发送到被控端（立即生效）",
+                theme,
+            ))
+            .child(card)
+            .into_any_element()
+    }
+
+    fn local_shortcut_editor(&self, first: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let draft = &self.shortcut_draft;
+        let preview_caps = draft.key_caps();
+        let mod_btn = |id: &'static str, label: &'static str, active: bool, set: fn(&mut LocalShortcut), cx: &mut Context<Self>| {
+            let b = Button::new(id).xsmall().label(label);
+            let b = if active { b.primary() } else { b.outline() };
+            b.on_click(cx.listener(move |this, _, window, cx| {
+                set(&mut this.shortcut_draft);
+                this.shortcut_error = None;
+                window.focus(&this.shortcut_focus, cx);
+                cx.notify();
+            }))
+        };
+        let quick_keys: [(&str, &str); 10] = [
+            ("left", "←"),
+            ("right", "→"),
+            ("up", "↑"),
+            ("down", "↓"),
+            ("q", "Q"),
+            ("w", "W"),
+            ("h", "H"),
+            ("m", "M"),
+            ("tab", "Tab"),
+            ("space", "Space"),
+        ];
+
+        v_flex()
+            .id("shortcut-editor")
+            .track_focus(&self.shortcut_focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_shortcut_key_down(ev, cx)))
+            .px_4()
+            .py_3()
+            .gap_2p5()
+            .bg(theme.muted.opacity(0.35))
+            .when(!first, |d| d.border_t_1().border_color(theme.border))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .when(preview_caps.is_empty(), |d| {
+                                d.child(div().text_sm().text_color(theme.muted_foreground).child("直接按下组合键，或在下方点选修饰键 + 主键"))
+                            })
+                            .when(!preview_caps.is_empty(), |d| {
+                                d.children(preview_caps.into_iter().map(|c| shortcut_cap(c, theme)))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("sc-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_shortcut(cx))),
+                            )
+                            .child(
+                                Button::new("sc-save")
+                                    .primary()
+                                    .xsmall()
+                                    .label("保存")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_shortcut(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("修饰键"))
+                    .child(mod_btn("sc-mod-ctrl", "⌃ Control", draft.ctrl, |d| d.ctrl = !d.ctrl, cx))
+                    .child(mod_btn("sc-mod-alt", "⌥ Option", draft.alt, |d| d.alt = !d.alt, cx))
+                    .child(mod_btn("sc-mod-shift", "⇧ Shift", draft.shift, |d| d.shift = !d.shift, cx))
+                    .child(mod_btn("sc-mod-cmd", "⌘ Command", draft.cmd, |d| d.cmd = !d.cmd, cx)),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("常用键"))
+                    .children(quick_keys.into_iter().enumerate().map(|(i, (key_id, label))| {
+                        let active = draft.key == key_id;
+                        let b = Button::new(("sc-quick", i)).xsmall().label(label);
+                        let b = if active { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |this, _, window, cx| {
+                            this.shortcut_draft.key = key_id.into();
+                            this.shortcut_error = None;
+                            window.focus(&this.shortcut_focus, cx);
+                            cx.notify();
+                        }))
+                    }))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("（也可直接按键盘任意键填入主键）")),
+            )
+            .children(self.shortcut_error.map(|err| div().text_xs().text_color(theme.danger).child(err)))
             .into_any_element()
     }
 
@@ -2028,6 +2373,23 @@ fn kbd(text: String, theme: &Theme) -> impl IntoElement {
         .bg(theme.muted)
         .text_size(px(12.))
         .text_color(theme.muted_foreground)
+        .child(text)
+}
+
+/// “仅控制端响应的快捷键”浅蓝色键帽徽章。
+fn shortcut_cap(text: String, theme: &Theme) -> impl IntoElement {
+    div()
+        .min_w(px(26.))
+        .h(px(24.))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(theme.primary.opacity(0.12))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.primary)
         .child(text)
 }
 

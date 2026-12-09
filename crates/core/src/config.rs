@@ -150,6 +150,149 @@ impl CodecPref {
 
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
+/// 远控时仅在控制端本地响应的快捷键（不会发送到被控端）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalShortcut {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub cmd: bool,
+    /// 统一小写键名，如 "left"、"right"、"up"、"down"、"q"、"space"、"tab"、"f1" 等。
+    pub key: String,
+}
+
+impl LocalShortcut {
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.cmd
+    }
+
+    /// 校验并规范化按键名称，避免无效键名落盘。
+    pub fn normalize_key(raw: &str) -> Option<String> {
+        let k = raw.trim().to_ascii_lowercase();
+        let ok = matches!(
+            k.as_str(),
+            "left"
+                | "right"
+                | "up"
+                | "down"
+                | "space"
+                | "tab"
+                | "enter"
+                | "escape"
+                | "backspace"
+                | "delete"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+                | "-"
+                | "="
+                | "["
+                | "]"
+                | "\\"
+                | ";"
+                | "'"
+                | ","
+                | "."
+                | "/"
+                | "`"
+        ) || (k.len() == 1 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+        if ok { Some(k) } else { None }
+    }
+
+    /// 主键的友好键帽文本（如 "left" -> "←"）。
+    pub fn key_display(key: &str) -> String {
+        match key {
+            "left" => "←".into(),
+            "right" => "→".into(),
+            "up" => "↑".into(),
+            "down" => "↓".into(),
+            "space" => "Space".into(),
+            "tab" => "Tab".into(),
+            "enter" => "↩".into(),
+            "escape" => "Esc".into(),
+            "backspace" => "⌫".into(),
+            "delete" => "⌦".into(),
+            "home" => "Home".into(),
+            "end" => "End".into(),
+            "pageup" => "PgUp".into(),
+            "pagedown" => "PgDn".into(),
+            other => other.to_ascii_uppercase(),
+        }
+    }
+
+    /// 按 macOS 习惯拆分键帽，便于渲染成独立的快捷键徽章。
+    pub fn key_caps(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.ctrl {
+            out.push(if cfg!(target_os = "macos") { "⌃" } else { "Ctrl" }.into());
+        }
+        if self.alt {
+            out.push(if cfg!(target_os = "macos") { "⌥" } else { "Alt" }.into());
+        }
+        if self.shift {
+            out.push(if cfg!(target_os = "macos") { "⇧" } else { "Shift" }.into());
+        }
+        if self.cmd {
+            out.push(if cfg!(target_os = "macos") { "⌘" } else { "Win" }.into());
+        }
+        if !self.key.is_empty() {
+            out.push(Self::key_display(&self.key));
+        }
+        out
+    }
+
+    /// 常见本地系统快捷键的简短说明（仅展示用途）。
+    pub fn hint(&self) -> Option<&'static str> {
+        match (self.ctrl, self.alt, self.shift, self.cmd, self.key.as_str()) {
+            (true, false, false, false, "left") => Some("向左切换控制端桌面"),
+            (true, false, false, false, "right") => Some("向右切换控制端桌面"),
+            (true, false, false, false, "up") => Some("调度中心（控制端）"),
+            (true, false, false, false, "down") => Some("应用窗口（控制端）"),
+            (false, false, false, true, "q") => Some("断开远程桌面（不退出 uulan）"),
+            (false, false, false, true, "w") => Some("关闭远程窗口"),
+            (false, false, false, true, "h") => Some("隐藏远程桌面"),
+            (false, false, false, true, "m") => Some("最小化远程窗口"),
+            _ => None,
+        }
+    }
+}
+
+/// 默认留在本机响应的系统快捷键：左右/上切屏 + ⌘Q 退出远程桌面。
+pub fn default_local_shortcuts() -> Vec<LocalShortcut> {
+    if cfg!(target_os = "macos") {
+        vec![
+            LocalShortcut { ctrl: true, alt: false, shift: false, cmd: false, key: "left".into() },
+            LocalShortcut { ctrl: true, alt: false, shift: false, cmd: false, key: "right".into() },
+            LocalShortcut { ctrl: true, alt: false, shift: false, cmd: false, key: "up".into() },
+            LocalShortcut { ctrl: false, alt: false, shift: false, cmd: true, key: "q".into() },
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// 序列化本地快捷键列表为 JSON，供运行中会话实时热更新。
+pub fn local_shortcuts_json(list: &[LocalShortcut]) -> String {
+    serde_json::to_string(list).unwrap_or_else(|_| "[]".into())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -172,6 +315,9 @@ pub struct Settings {
     pub edge_pos: f32,
     /// Windows: where the session window was when it closed, per host, newest first.
     pub window_places: Vec<crate::placement::WindowPlace>,
+    /// 远控时仅在控制端本地响应的快捷键列表（不发送到被控端）。
+    #[serde(default = "default_local_shortcuts")]
+    pub local_shortcuts: Vec<LocalShortcut>,
 }
 
 impl Default for Settings {
@@ -193,6 +339,7 @@ impl Default for Settings {
             show_toolbar: true,
             edge_pos: 0.5,
             window_places: Vec::new(),
+            local_shortcuts: default_local_shortcuts(),
         }
     }
 }

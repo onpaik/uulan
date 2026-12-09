@@ -576,6 +576,8 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "toolbar": v.showToolbar.toggle()
         case "privacy_on": v.session.privacy(P.privacyModeCover)
         case "privacy_off": v.session.privacy(P.privacyModeOff)
+        case _ where c.hasPrefix("local_shortcuts:"):
+            v.updateLocalShortcuts(json: String(c.dropFirst("local_shortcuts:".count)))
         case "privacy_dark": v.session.privacy(P.privacyModeDisplaysOff)
         case "sync_privacy_image": v.session.syncPrivacyImage()
         case "pick_privacy_image": v.pickPrivacyImage()
