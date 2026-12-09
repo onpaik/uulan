@@ -2,7 +2,8 @@
 
 pub const VERSION: u16 = 2;
 pub const MAGIC: u16 = 0x4C53;
-pub const MAX_PAYLOAD: usize = 1376;
+// 适配公司 VPN 1400 MTU：将单包视频负载降至 1200 字节（含各层协议头约 1256 字节），避免大帧分片丢包
+pub const MAX_PAYLOAD: usize = 1200;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;

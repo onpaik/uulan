@@ -88,7 +88,8 @@ final class UdpServer {
     private let paceLock = NSLock()
     private var paceMbpsShared: UInt64 = UdpServer.defaultPaceMbps
     private var paceMbps: UInt64 = UdpServer.defaultPaceMbps
-    static let defaultPaceMbps: UInt64 = 750
+    // 适配跨城 VPN：默认大帧平滑发送速率改为 60 Mbps，防止突发打满隧道
+    static let defaultPaceMbps: UInt64 = 60
     private var pktScratch = [UInt8](repeating: 0, count: P.videoHeader + P.maxPayload)
 
     // Stats (guarded by `statsLock`; never blocks on send thread).

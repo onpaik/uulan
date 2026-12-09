@@ -58,9 +58,10 @@ struct OneSecMetrics {
 /// cut) it goes back up 15 %, between 100 and 900 Mbit/s. Loss that hits small frames as much
 /// as large ones is random, not bursts: slowing down wouldn't help, NACKs handle it.
 final class PaceController {
-    static let minMbps = 100
+    // 适配跨城 VPN：放宽平滑发送速率下限与上限，避免关键帧 750 Mbps 突发冲爆 VPN 缓冲
+    static let minMbps = 20
     /// Upper bound; --pace-mbps lowers it (and the starting rate with it).
-    static var maxMbps = 900
+    static var maxMbps = 150
     private(set) var mbps = min(Int(UdpServer.defaultPaceMbps), PaceController.maxMbps)
     private var cleanSecs = 0
     private var holdUntilUs: UInt64 = 0
@@ -242,9 +243,11 @@ final class AdaptiveController {
         // Judging by p95 cut the bitrate 20 % at every such hiccup, and as the cuts piled up the
         // resolution too, so the picture got blurrier the longer a session ran. Same rule as
         // the Windows host (client/src/host/adapt.rs).
+        // 跨城 VPN 正常 RTT 在 40ms 左右，去掉写死的 rttMinUs > 25_000 绝对阈值，
+        // 仅按相对基线的排队延迟增长判断拥塞，避免误杀分辨率
         let queueUs = m.rttMinUs > baselineRttUs ? m.rttMinUs - baselineRttUs : 0
         let delayBad = m.clientFresh && m.rttMinUs > 0 && baselineRttUs > 0 &&
-            (queueUs > max(10_000, baselineRttUs) || m.rttMinUs > 25_000)
+            (queueUs > max(15_000, baselineRttUs / 2))
         let clientNetBad = lossBad || delayBad
         lastNetBad = clientNetBad || (m.sendQueueP95Us > 5_000 || m.sendErrors >= 3)
         let netBad = localNetBad || clientNetBad
