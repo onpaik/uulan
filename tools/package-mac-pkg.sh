@@ -34,7 +34,9 @@ plutil -replace 0.BundleIsRelocatable -bool NO $work/component.plist
 
 pkgbuild --root $work/root --component-plist $work/component.plist --identifier $id.pkg --version $version \
   --install-location /Applications --scripts $ROOT/installer/macos/scripts $work/pkgs/uulan-app.pkg >/dev/null
-sed -e "s/@VERSION@/$version/g" -e "s/@PKGID@/$id.pkg/g" $ROOT/installer/macos/distribution.xml >$work/distribution.xml
+arch=$(lipo -archs "$APP/Contents/MacOS/uulan" | tr ' ' ',')
+[[ -n $arch ]] || arch=arm64
+sed -e "s/@VERSION@/$version/g" -e "s/@PKGID@/$id.pkg/g" -e "s/@ARCH@/$arch/g" $ROOT/installer/macos/distribution.xml >$work/distribution.xml
 sign=()
 [[ -n ${UULAN_PKG_SIGN_ID:-} ]] && sign=(--sign $UULAN_PKG_SIGN_ID)
 productbuild --distribution $work/distribution.xml --package-path $work/pkgs \

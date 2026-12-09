@@ -1,31 +1,37 @@
 #!/bin/zsh
 # Builds the Mac app and packages it as dist/uulan.app (signed), plus the bare binary
 # dist/uulan for running from Terminal.
-#   tools/package-mac.sh              build (release), package, sign
-#   tools/package-mac.sh --no-build   package what target/release already has
-#
-# macOS ties the Screen Recording / Accessibility grants to the bundle id and the signing
-# certificate. Releases are signed with uulan's own certificate ("uulan Release Signing", the
-# MACOS_SIGN_P12 repository secret), so a build signed with it here, under the same bundle id,
-# shares the released app's grants: allowed once, kept by every release and dev build.
-#
-# Signing, the first that is there:
-#   $UULAN_SIGN_ID (identity name or SHA-1; CI sets it after importing the secret)
-#   $UULAN_SIGN_P12, by default local/signing/uulan-signing.p12 (the same certificate; password
-#     in p12-password next to it), imported into a keychain of its own under target/ (not the
-#     login keychain, and not added to the keychain search list)
-#   the first "Apple Development" or "Developer ID Application" identity in the keychain
-#   ad-hoc: changes with every build, so the app has to be allowed again after each one
-# $UULAN_BUNDLE_ID overrides the bundle id (io.github.jizizr.uulan).
+#   tools/package-mac.sh                              build (release), package, sign
+#   tools/package-mac.sh --no-build                   package what target/release already has
+#   tools/package-mac.sh --target x86_64-apple-darwin 交叉编译并打包指定架构
 set -eu
 ROOT=${0:A:h:h}
 DIST=$ROOT/dist
-BIN=$ROOT/target/release/uulan
 APP=$DIST/uulan.app
 cd $ROOT
 
-if [[ ${1:-} != --no-build ]]; then
-  cargo build --release -p uulan
+NO_BUILD=0
+TARGET=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-build) NO_BUILD=1; shift ;;
+    --target) TARGET="${2:?missing target triple}"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [[ -n $TARGET ]]; then
+  BIN=$ROOT/target/$TARGET/release/uulan
+else
+  BIN=$ROOT/target/release/uulan
+fi
+
+if [[ $NO_BUILD -eq 0 ]]; then
+  if [[ -n $TARGET ]]; then
+    cargo build --release --target "$TARGET" -p uulan
+  else
+    cargo build --release -p uulan
+  fi
 fi
 [[ -x $BIN ]] || { echo "no $BIN: build first"; exit 1; }
 

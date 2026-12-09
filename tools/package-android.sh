@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="$ROOT/mobile/android"
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
-# SHA-256 of the certificate in ~/uulan-android-release.jks (made 2026-12-08, valid to 2126).
-RELEASE_CERT_SHA256=46255d7b22b35ccb176906c44e5dccb139fc4c6af003326b192e2028a642189a
+# SHA-256 of the certificate in local/signing/uulan-android-release.jks (onpaik fork).
+RELEASE_CERT_SHA256="${UULAN_ANDROID_CERT_SHA256:-864361acb4abd6f362a7ac8799e30f9b8f6e58746caf7a20adc30baeafae5976}"
 
 version=$(sed -n 's/^versionName=//p' "$ANDROID_DIR/version.properties" | tr -d '[:space:]')
 [[ -n $version ]] || { echo "no versionName in $ANDROID_DIR/version.properties" >&2; exit 1; }

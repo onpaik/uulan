@@ -49,6 +49,8 @@ jobs:
           swift --version
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-xcode27.2
@@ -95,20 +97,26 @@ jobs:
           test -n "$id"
           echo "UULAN_SIGN_ID=$id" >> "$GITHUB_ENV"
 
-      - name: Package
+      - name: Package (Apple Silicon arm64)
         run: |
           tools/package-mac.sh
+          lipo -archs dist/uulan.app/Contents/MacOS/uulan
           codesign -d -r- dist/uulan.app
+          tools/package-mac-pkg.sh uulan-macos-arm64.pkg
 
-      # The installer package (install and update: quits the running app, preserves TCC grants
-      # across matching signatures, starts it again).
-      - name: Installer package
-        run: tools/package-mac-pkg.sh uulan-macos-arm64.pkg
+      - name: Package (Intel x86_64)
+        run: |
+          tools/package-mac.sh --target x86_64-apple-darwin
+          lipo -archs dist/uulan.app/Contents/MacOS/uulan
+          codesign -d -r- dist/uulan.app
+          tools/package-mac-pkg.sh uulan-macos-x86_64.pkg
 
       - uses: actions/upload-artifact@v4
         with:
-          name: uulan-macos-arm64
-          path: uulan-macos-arm64.pkg
+          name: uulan-macos
+          path: |
+            uulan-macos-arm64.pkg
+            uulan-macos-x86_64.pkg
           if-no-files-found: error
 
   windows:
@@ -117,6 +125,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
@@ -144,10 +154,79 @@ jobs:
           path: uulan-windows-x64-setup.exe
           if-no-files-found: error
 
-  release:
-    name: GitHub release
+  android:
+    name: Android APK (release)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Tests and debug APK
+        run: tools/build-android.sh
+
+      - name: Signed release APK
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          UULAN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          UULAN_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          UULAN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::no ANDROID_KEYSTORE secret: a release must be signed with the release key"
+            exit 1
+          fi
+          export UULAN_ANDROID_KEYSTORE="$RUNNER_TEMP/uulan-release.jks"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$UULAN_ANDROID_KEYSTORE"
+          tools/package-android.sh --skip-ffi
+          rm -f "$UULAN_ANDROID_KEYSTORE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-android
+          path: dist/uulan-android-*.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS IPA (release)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 27.2
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-xcode27.2
+      - name: XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Unsigned IPA
+        run: tools/package-ios-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-ios
+          path: dist/uulan-ios-*-unsigned.ipa
+          if-no-files-found: error
+
+  release:
+    name: GitHub release (all platforms)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows, android, ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -172,17 +251,38 @@ jobs:
 
       # 功能 / 修复 / 其他 from the commit subjects since the previous tag (tools/release-notes.sh).
       - name: Release notes
-        run: tools/release-notes.sh "$GITHUB_REF_NAME" > notes.md && cat notes.md
+        run: |
+          tools/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+          android_apk=$(basename assets/uulan-android-*.apk)
+          ios_ipa=$(basename assets/uulan-ios-*-unsigned.ipa)
+          cat >> notes.md <<EOF
+
+          ### 安装包说明
+          - **macOS (Apple 芯片)**：\`uulan-macos-arm64.pkg\`
+          - **macOS (Intel 芯片)**：\`uulan-macos-x86_64.pkg\`
+          - **Windows (x64)**：\`uulan-windows-x64-setup.exe\`
+          - **Android**：\`$android_apk\`
+          - **iOS (未签名 IPA)**：\`$ios_ipa\`（可使用 AltStore / SideStore / Sideloadly / TrollStore 自签安装）
+          EOF
+          cat notes.md
 
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd assets
-          files="uulan-macos-arm64.pkg uulan-windows-x64-setup.exe"
-          sha256sum $files > SHA256SUMS
+          android_apk=$(basename uulan-android-*.apk)
+          ios_ipa=$(basename uulan-ios-*-unsigned.ipa)
+          files=(
+            "uulan-macos-arm64.pkg"
+            "uulan-macos-x86_64.pkg"
+            "uulan-windows-x64-setup.exe"
+            "$android_apk"
+            "$ios_ipa"
+          )
+          sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --latest --notes-file ../notes.md $files SHA256SUMS
+            --latest --notes-file ../notes.md "${files[@]}" SHA256SUMS
 
   nightly:
     name: Nightly pre-release (desktop)
@@ -204,7 +304,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mv assets/uulan-macos-arm64.pkg assets/uulan-macos-arm64-nightly.pkg
+          mv assets/uulan-macos-x86_64.pkg assets/uulan-macos-x86_64-nightly.pkg
           mv assets/uulan-windows-x64-setup.exe assets/uulan-windows-x64-nightly-setup.exe
           bash tools/publish-nightly.sh desktop \
             assets/uulan-macos-arm64-nightly.pkg \
+            assets/uulan-macos-x86_64-nightly.pkg \
             assets/uulan-windows-x64-nightly-setup.exe

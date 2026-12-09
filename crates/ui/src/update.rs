@@ -99,11 +99,13 @@ pub fn spawn(current: String, tx: UnboundedSender<Msg>) {
 
 /// The file to download from the release page for this computer.
 pub fn asset(u: &Update) -> &'static str {
-    match (cfg!(target_os = "macos"), u.nightly) {
-        (true, false) => "uulan-macos-arm64.pkg",
-        (true, true) => "uulan-macos-arm64-nightly.pkg",
-        (false, false) => "uulan-windows-x64-setup.exe",
-        (false, true) => "uulan-windows-x64-nightly-setup.exe",
+    match (cfg!(target_os = "macos"), cfg!(target_arch = "x86_64"), u.nightly) {
+        (true, true, false) => "uulan-macos-x86_64.pkg",
+        (true, true, true) => "uulan-macos-x86_64-nightly.pkg",
+        (true, false, false) => "uulan-macos-arm64.pkg",
+        (true, false, true) => "uulan-macos-arm64-nightly.pkg",
+        (false, _, false) => "uulan-windows-x64-setup.exe",
+        (false, _, true) => "uulan-windows-x64-nightly-setup.exe",
     }
 }
 
