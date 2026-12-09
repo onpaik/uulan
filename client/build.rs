@@ -24,11 +24,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", pkg.join("Package.swift").display());
     println!("cargo:rerun-if-changed={}", pkg.join("Sources").display());
 
-    // 按 Rust 目标架构决定 Swift 构建架构，支持在 Intel Mac 上直接交叉编译 arm64 版本
+    // 按 Rust 目标架构决定 Swift 构建架构，支持跨架构交叉编译（Intel <-> Apple Silicon）
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let (swift_arch, swift_triple_dir) = match target_arch.as_str() {
-        "aarch64" => ("arm64", "arm64-apple-macosx"),
-        _ => ("x86_64", "x86_64-apple-macosx"),
+    let swift_arch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        _ => "x86_64",
     };
 
     // Always an optimized Swift build: the host's packetizer / pacing run in it.
@@ -42,10 +42,23 @@ fn main() {
         .status()
         .expect("running `swift build` (Xcode or the Command Line Tools must be installed)");
     assert!(status.success(), "swift build failed");
-    println!(
-        "cargo:rustc-link-search=native={}",
-        pkg.join(".build").join(swift_triple_dir).join("release").display()
-    );
+
+    // 通过 `--show-bin-path` 动态获取各版本 SwiftPM 的真实输出目录（兼容 Swift 5.x 与 Xcode 27+）
+    let bin_out = Command::new("swift")
+        .args(["build", "-c", "release", "--arch", swift_arch, "--show-bin-path", "--package-path"])
+        .arg(&pkg)
+        .env_remove("CC")
+        .env_remove("CFLAGS")
+        .env_remove("SDKROOT")
+        .output()
+        .expect("running `swift build --show-bin-path`");
+    assert!(bin_out.status.success(), "swift build --show-bin-path failed");
+    let bin_dir = String::from_utf8(bin_out.stdout)
+        .expect("swift bin path utf-8")
+        .trim()
+        .to_string();
+    assert!(!bin_dir.is_empty(), "empty swift bin path");
+    println!("cargo:rustc-link-search=native={bin_dir}");
     println!("cargo:rustc-link-lib=static=UulanMac");
 
     // The Swift runtime: system copies in /usr/lib/swift, toolchain back-deploy libs next to them.
