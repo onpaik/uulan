@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "uulan 远程桌面"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "uulan 远程桌面客户端"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "uulan"
+    }
+  ]
+}

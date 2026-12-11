@@ -1,0 +1,12 @@
+.hvigor/
+oh_modules/
+build/
+local.properties
+entry/.cxx/
+entry/build/
+entry/oh_modules/
+entry/src/main/cpp/prebuilt/
+entry/src/main/cpp/include/
+.idea/
+.DS_Store
+/.sign/

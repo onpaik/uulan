@@ -1,0 +1,5 @@
+{
+  "name": "libuulan_ohos.so",
+  "version": "0.1.0",
+  "types": "./Index.d.ts"
+}

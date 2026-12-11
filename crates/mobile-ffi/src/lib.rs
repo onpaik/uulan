@@ -116,8 +116,7 @@ fn log(msg: &str) {
     write_log(&format!("[{:.3}] {msg}", t % 100_000.0));
 }
 
-/// A log line: to logcat (tag "uulan") on Android, whose stderr goes nowhere; to stderr elsewhere
-/// (Xcode's console on iOS).
+/// Android 使用 logcat，鸿蒙使用 hilog，其余平台写入 stderr。
 fn write_log(line: &str) {
     #[cfg(target_os = "android")]
     {
@@ -130,7 +129,25 @@ fn write_log(line: &str) {
             unsafe { __android_log_write(ANDROID_LOG_INFO, c"uulan".as_ptr(), text.as_ptr()) };
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_env = "ohos")]
+    {
+        use std::ffi::{c_int, c_uint};
+
+        extern "C" {
+            fn OH_LOG_Print(
+                log_type: c_int, level: c_int, domain: c_uint, tag: *const c_char,
+                fmt: *const c_char, ...
+            ) -> c_int;
+        }
+        const LOG_APP: c_int = 0;
+        const LOG_INFO: c_int = 4;
+        if let Ok(text) = CString::new(line.replace('\0', " ")) {
+            unsafe {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x3200, c"uulan".as_ptr(), c"%{public}s".as_ptr(), text.as_ptr())
+            };
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     eprintln!("{line}");
 }
 

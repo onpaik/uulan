@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "uulan HarmonyOS NEXT entry module",
+  "main": "",
+  "author": "onpaik",
+  "license": "MIT",
+  "dependencies": {
+    "libuulan_ohos.so": "file:./src/main/cpp/types/libuulan_ohos"
+  }
+}

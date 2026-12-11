@@ -17,6 +17,7 @@ pub enum Channel {
     Desktop,
     Android,
     Ios,
+    Ohos,
 }
 
 impl Channel {
@@ -25,6 +26,7 @@ impl Channel {
             "desktop" => Some(Channel::Desktop),
             "android" => Some(Channel::Android),
             "ios" => Some(Channel::Ios),
+            "ohos" => Some(Channel::Ohos),
             _ => None,
         }
     }
@@ -34,6 +36,7 @@ impl Channel {
             Channel::Desktop => "v",
             Channel::Android => "android-v",
             Channel::Ios => "ios-v",
+            Channel::Ohos => "ohos-v",
         }
     }
 
@@ -42,6 +45,7 @@ impl Channel {
             Channel::Desktop => "<!-- nightly:desktop -->",
             Channel::Android => "<!-- nightly:android -->",
             Channel::Ios => "<!-- nightly:ios -->",
+            Channel::Ohos => "<!-- nightly:ohos -->",
         }
     }
 }
@@ -405,6 +409,35 @@ mod tests {
         assert_eq!(check(&list(), Channel::Ios, "0.1.0-nightly (c103bfa)").unwrap(), None);
         // A nightly build is not offered stable releases.
         assert_eq!(check(&list(), Channel::Desktop, "0.3.0-nightly (7902c18)").unwrap(), None);
+    }
+
+    #[test]
+    fn ohos_stable_builds_only_follow_ohos_releases() {
+        let channel = Channel::from_name("ohos").unwrap();
+        assert_eq!(channel, Channel::Ohos);
+        let releases = serde_json::json!([
+            release("android-v9.0.0", false, ""),
+            release("ohos-v0.3.0-rc.1", true, ""),
+            release("ohos-v0.2.0", false, ""),
+        ]).to_string();
+        let update = check(&releases, channel, "0.1.0").unwrap().unwrap();
+        assert_eq!(update.version, "0.2.0");
+        assert!(!update.nightly);
+        assert_eq!(check(&releases, channel, "0.2.0").unwrap(), None);
+    }
+
+    #[test]
+    fn ohos_nightly_builds_only_follow_the_ohos_commit() {
+        let body = format!(
+            "{}| 鸿蒙 | [`abcdef1`](https://x/commit/abcdef1) | — | HAP <!-- nightly:ohos --> |",
+            nightly_body("7902c18", "[`1234567`](https://x/commit/1234567)")
+        );
+        let releases = serde_json::json!([release("nightly", true, &body)]).to_string();
+        let update = check(&releases, Channel::Ohos, "0.1.0-nightly (1234567)").unwrap().unwrap();
+        assert_eq!(update.version, "abcdef1");
+        assert!(update.nightly);
+        assert_eq!(check(&releases, Channel::Ohos, "0.1.0-nightly (abcdef1)").unwrap(), None);
+        assert_eq!(check(&list(), Channel::Ohos, "0.1.0-nightly (1234567)").unwrap(), None);
     }
 
     #[test]

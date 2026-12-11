@@ -68,8 +68,8 @@ char *uulan_mobile_combos(uint8_t host_os);
 ///  codecs: [{id, label}], appearances: [{id, label}]}. Free with uulan_free_string.
 char *uulan_mobile_stream_options(void);
 
-/// 检查更新：`releases_json` 是 https://api.github.com/repos/jizizr/uulan/releases 的内容（自己取），
-/// `channel` "android" / "ios"，`current` 是 app 的版本（"0.1.0" 或 "0.1.0-nightly (abc1234)"）。
+/// 检查更新：`releases_json` 是 https://api.github.com/repos/onpaik/uulan/releases 的响应。
+/// `channel` 为 "android"、"ios" 或 "ohos"，`current` 是应用版本（"0.1.0" 或 "0.1.0-nightly (abc1234)"）。
 /// {"update": {version, nightly, url, date, notes: [String]} | null}，或 {"error": "..."}。
 /// Free with uulan_free_string.
 char *uulan_mobile_update_check(const char *releases_json, const char *channel, const char *current);
