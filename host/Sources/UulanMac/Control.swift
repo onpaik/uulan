@@ -1171,6 +1171,8 @@ final class Session {
             cap.updateSize(width: w, height: h)
         }
         encoderSink.set(enc)
+        // 静态/锁屏画面下重推最近一帧，确保重建编码器后立即产出新分辨率关键帧，避免停滞在 0 fps
+        cap.reemitLastFrameIfIdle()
         lastResizeUs = Clock.nowUs()
         sessionWidth = w; sessionHeight = h
         log("stream \(oldW)x\(oldH) -> \(w)x\(h) (\(reason); window \(viewportW)x\(viewportH), congestion step \(congestLevel))")
