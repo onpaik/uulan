@@ -1,169 +1,30 @@
 import AppKit
+import CUulan
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 import UulanAppleCore
 
-/// 从本机剪贴板采集到的原始图片负载：主线程只取字节，转 PNG 放到后台队列执行。
-enum ClipboardImagePayload {
-    /// 剪贴板已直接包含 PNG 字节流，无需重编码。
-    case png(Data)
-    /// 剪贴板为 TIFF / JPEG 等其他格式，需在后台队列无损转为 PNG。
-    case raw(Data)
-
-    func toPNG() -> Data? {
-        switch self {
-        case let .png(data):
-            return ClipboardImageCodec.isPNG(data) ? data : ClipboardImageCodec.toPNG(data)
-        case let .raw(data):
-            return ClipboardImageCodec.toPNG(data)
-        }
-    }
-}
-
-/// 剪贴板图片编解码工具（基于 ImageIO，保留 Retina 原生像素尺寸与 DPI）。
-enum ClipboardImageCodec {
-    private static let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-
-    static func isPNG(_ data: Data) -> Bool {
-        data.count >= pngMagic.count && data.prefix(pngMagic.count).elementsEqual(pngMagic)
-    }
-
-    /// 将 TIFF / JPEG / PNG 等任意受支持的图片数据无损转为 PNG。
-    static func toPNG(_ data: Data) -> Data? {
-        guard !data.isEmpty else { return nil }
-        if isPNG(data) { return data }
-        return transcode(data, to: UTType.png.identifier as CFString)
-    }
-
-    /// 将 PNG 转为 TIFF，供极少数只读 `.tiff` 的传统 AppKit 应用按需读取。
-    static func pngToTIFF(_ png: Data) -> Data? {
-        guard !png.isEmpty else { return nil }
-        return transcode(png, to: UTType.tiff.identifier as CFString)
-    }
-
-    private static func transcode(_ data: Data, to uti: CFString) -> Data? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
-        else { return nil }
-        let out = NSMutableData()
-        guard let dst = CGImageDestinationCreateWithData(out as CFMutableData, uti, 1, nil) else { return nil }
-        var props: [CFString: Any] = [:]
-        if let srcProps = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
-            if let dpiW = srcProps[kCGImagePropertyDPIWidth] { props[kCGImagePropertyDPIWidth] = dpiW }
-            if let dpiH = srcProps[kCGImagePropertyDPIHeight] { props[kCGImagePropertyDPIHeight] = dpiH }
-        }
-        CGImageDestinationAddImage(dst, cg, props.isEmpty ? nil : (props as CFDictionary))
-        guard CGImageDestinationFinalize(dst) else { return nil }
-        return out as Data
-    }
-}
-
-/// 剪贴板 PNG 分片重组器（与 Rust 端 ClipImageRx 协议完全一致）。
-struct ClipImageReassembler {
-    private var imageId: UInt32 = 0
-    private var total = 0
-    private var buf = Data()
-
-    mutating func reset() {
-        imageId = 0
-        total = 0
-        buf.removeAll(keepingCapacity: false)
-    }
-
-    /// 喂入一条 `CLIP_IMAGE` 载荷（不含首字节 format），拼齐且 PNG 魔数合法后返回完整字节。
-    mutating func push(_ payload: [UInt8]) -> Data? {
-        var r = Reader(payload)
-        guard let id = r.u32(),
-              let total32 = r.u32(),
-              let offset32 = r.u32()
-        else {
-            reset()
-            return nil
-        }
-        let total = Int(total32)
-        let offset = Int(offset32)
-        let chunkLen = r.remaining
-        guard id != 0,
-              total > 0,
-              total <= P.clipImageMax,
-              chunkLen > 0,
-              chunkLen <= P.clipImageChunk,
-              offset >= 0,
-              offset <= total - chunkLen
-        else {
-            reset()
-            return nil
-        }
-        if offset == 0 {
-            imageId = id
-            self.total = total
-            buf = Data(capacity: min(total, 4 << 20))
-        }
-        guard imageId == id, self.total == total, buf.count == offset else {
-            reset()
-            return nil
-        }
-        buf.append(contentsOf: r.b[r.pos...])
-        if buf.count == self.total {
-            let done = buf
-            reset()
-            return ClipboardImageCodec.isPNG(done) ? done : nil
-        }
-        return nil
-    }
-}
-
-/// 按需为剪贴板图片提供 `.tiff` 格式（主格式 `.png` 已直接写入，避免无谓占用内存）。
-private final class LazyTiffPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
-    private let pngData: Data
-
-    init(pngData: Data) {
-        self.pngData = pngData
-        super.init()
-    }
-
-    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-        guard type == .tiff, let tiff = ClipboardImageCodec.pngToTIFF(pngData) else { return }
-        item.setData(tiff, forType: .tiff)
-    }
-
-    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {}
-}
-
-/// Two-way clipboard sync: plain text, images (PNG) and file announcements both ways.
-/// Polls NSPasteboard (macOS has no change notification) and strictly guards against loopback
-/// via `changeCount` and `ownFiles`.
+/// Two-way clipboard sync: plain text and file announcements both ways. Polls NSPasteboard
+/// (macOS has no change notification) and strictly guards against loopback via `changeCount`
+/// and `ownFiles`. What a copy here announces, and 微信输入法's pictures put back, is decided in
+/// Rust (crates/core/src/clip_watch.rs, the same as on Windows): this reads and writes.
 final class ClipboardSync {
     private let pb: NSPasteboard
     private let send: (String) -> Void
-    private let sendImage: ((ClipboardImagePayload) -> Void)?
     private let sendFiles: (([String]) -> Void)?
+    /// A picture was copied here (its PNG): announced like files (needs the file connection).
+    private let sendImage: ((Data) -> Void)?
     private let onWithdrawLocalFiles: (() -> Void)?
     private let onLocalOverwrite: (() -> Void)?
     private var timer: Timer?
     private var lastChange = 0
     /// The change count of files offered from the other side (staged for the session), or -1.
     private var ownFiles = -1
-    /// Whether the most recent local copy we announced was a file list.
-    private var announcedLocalFiles = false
-    /// 持有当前写入图片的按需 TIFF 提供者，直至剪贴板被下次更新覆盖。
-    private var imageProvider: LazyTiffPasteboardProvider?
+    /// The policy's handle (uulan_clip_*).
+    private let watch: UInt64
+    /// The change count of the last files that were 微信输入法's doing: looked at once.
+    private var weTypeChange = -1
     private let stopLock = NSLock()
     private var stopped = false
-    static let maxBytes = 1 << 20 - 64
-
-    private static let finderNodeRefType = NSPasteboard.PasteboardType("com.apple.finder.noderef")
-    private static let jpegType = NSPasteboard.PasteboardType("public.jpeg")
-    private static let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff, jpegType]
-    private static let richTextOrTableTypes: Set<NSPasteboard.PasteboardType> = [
-        .rtf,
-        .rtfd,
-        .tabularText,
-        NSPasteboard.PasteboardType("com.microsoft.Excel.biff12"),
-        NSPasteboard.PasteboardType("com.microsoft.Excel.biff8"),
-        NSPasteboard.PasteboardType("com.apple.iWork.TSPNativeData"),
-    ]
 
     private var isStopped: Bool {
         stopLock.lock()
@@ -174,17 +35,22 @@ final class ClipboardSync {
     init(
         pasteboard: NSPasteboard = .general,
         send: @escaping (String) -> Void,
-        sendImage: ((ClipboardImagePayload) -> Void)? = nil,
         sendFiles: (([String]) -> Void)? = nil,
+        sendImage: ((Data) -> Void)? = nil,
         onWithdrawLocalFiles: (() -> Void)? = nil,
         onLocalOverwrite: (() -> Void)? = nil
     ) {
         self.pb = pasteboard
         self.send = send
-        self.sendImage = sendImage
         self.sendFiles = sendFiles
+        self.sendImage = sendImage
         self.onWithdrawLocalFiles = onWithdrawLocalFiles
         self.onLocalOverwrite = onLocalOverwrite
+        self.watch = uulan_clip_new(sendFiles != nil)
+    }
+
+    deinit {
+        uulan_clip_free(watch)
     }
 
     private func onMain(_ f: @escaping () -> Void) {
@@ -199,7 +65,7 @@ final class ClipboardSync {
                 self.announceExistingFilesIfAny(skipChangeCount: skipChangeCount)
             }
             self.timer?.invalidate()
-            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
+            let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.poll() }
             RunLoop.main.add(t, forMode: .common)
             self.timer = t
         }
@@ -214,14 +80,59 @@ final class ClipboardSync {
     }
 
     private func announceExistingFilesIfAny(skipChangeCount: Int) {
-        guard let sendFiles,
+        guard sendFiles != nil,
               lastChange != ownFiles,
               lastChange != skipChangeCount,
-              let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty
+              lastChange != weTypeChange,
+              let urls = copiedFiles()
         else { return }
-        announcedLocalFiles = true
-        sendFiles(urls.map(\.path))
+        filesCopied(urls)
+    }
+
+    private func copiedFiles() -> [URL]? {
+        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return urls?.isEmpty == false ? urls : nil
+    }
+
+    private func filesCopied(_ urls: [URL]) {
+        guard let json = try? JSONSerialization.data(withJSONObject: urls.map(\.path)) else { return }
+        let change = lastChange
+        let code = changed(1, json)
+        // Not files after all, but 微信输入法's picture: not looked at again.
+        if code != 2 && code != 5 { weTypeChange = change }
+    }
+
+    /// Asks the policy about a copy here, and does what it says.
+    @discardableResult
+    private func changed(_ kind: UInt8, _ data: Data) -> UInt8 {
+        var out: UnsafeMutablePointer<UInt8>?
+        var outLen = 0
+        let code = data.withUnsafeBytes { b in
+            uulan_clip_changed(watch, kind, b.bindMemory(to: UInt8.self).baseAddress, b.count, &out, &outLen)
+        }
+        var body: Data?
+        if let out {
+            body = Data(bytes: out, count: outLen)
+            uulan_free_bytes(out, outLen)
+        }
+        switch code {
+        case 1:
+            if let body { send(String(decoding: body, as: UTF8.self)) }
+        case 2:
+            if let body, let paths = (try? JSONSerialization.jsonObject(with: body)) as? [String] { sendFiles?(paths) }
+        case 3:
+            if let body { sendImage?(body) }
+        case 4:
+            if let png = body {
+                writePicture(png, tiff: NSBitmapImageRep(data: png)?.tiffRepresentation)
+                log("clipboard: 微信输入法 made the picture a file: put back (\(png.count) bytes)")
+            }
+        case 5:
+            onWithdrawLocalFiles?()
+        default:
+            break
+        }
+        return code
     }
 
     func stop() {
@@ -237,8 +148,7 @@ final class ClipboardSync {
                 self.pb.clearContents()
             }
             self.ownFiles = -1
-            self.announcedLocalFiles = false
-            self.imageProvider = nil
+            uulan_clip_reset(self.watch)
         }
     }
 
@@ -262,129 +172,87 @@ final class ClipboardSync {
         // otherwise readObjects would trigger NSPasteboardItemDataProvider prematurely.
         if cc == ownFiles { return }
         ownFiles = -1
-        imageProvider = nil
         onLocalOverwrite?()
-
-        let items = pb.pasteboardItems ?? []
-        let hasFinderRef = items.contains { $0.types.contains(Self.finderNodeRefType) }
-        let directPng = pb.data(forType: .png).flatMap { $0.isEmpty ? nil : $0 }
-
-        // Finder 复制的文件（含 .png 图片文件）优先走文件剪贴板以保留文件名；
-        // 但若是非 Finder 工具（如截图软件）同时写入了临时 fileURL 与 PNG 位图，则优先走图片剪贴板。
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty,
-           (hasFinderRef || directPng == nil || sendImage == nil) {
-            if let sendFiles {
-                announcedLocalFiles = true
-                sendFiles(urls.map(\.path))
-            } else if announcedLocalFiles {
-                announcedLocalFiles = false
-                onWithdrawLocalFiles?()
-            }
-            return
-        }
-
-        if let sendImage, let imagePayload = extractImage(items: items, directPng: directPng) {
-            announcedLocalFiles = false
-            sendImage(imagePayload)
-            return
-        }
-
-        if let s = pb.string(forType: .string), !s.isEmpty, s.utf8.count <= ClipboardSync.maxBytes {
-            announcedLocalFiles = false
-            send(s)
-            return
-        }
-        if announcedLocalFiles {
-            announcedLocalFiles = false
-            onWithdrawLocalFiles?()
+        if let urls = copiedFiles() {
+            filesCopied(urls)
+        } else if sendImage != nil, Self.imageFirst(pb), let png = Self.pngData(pb) {
+            changed(2, png)
+        } else if let s = pb.string(forType: .string) {
+            changed(3, Data(s.utf8))
+        } else {
+            changed(0, Data())
         }
     }
 
-    /// 识别剪贴板是否以图片为主（避免将 Excel / Numbers / Word 复制表格时附带的 TIFF 预览误判为图片）。
-    private func extractImage(items: [NSPasteboardItem], directPng: Data?) -> ClipboardImagePayload? {
-        let payload: ClipboardImagePayload?
-        if let png = directPng {
-            payload = .png(png)
-        } else if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
-            payload = .raw(tiff)
-        } else if let jpeg = pb.data(forType: Self.jpegType), !jpeg.isEmpty {
-            payload = .raw(jpeg)
-        } else {
-            return nil
-        }
+    private static let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
 
-        let text = pb.string(forType: .string)
-        guard let text, !text.isEmpty else {
-            return payload
+    /// A picture, not text with a picture beside it (a table copied from Numbers or Excel comes
+    /// with an image of itself): the copying app put an image type before any text.
+    static func imageFirst(_ pb: NSPasteboard) -> Bool {
+        guard let types = pb.types else { return false }
+        guard let img = types.firstIndex(where: { imageTypes.contains($0) }) else { return false }
+        let text = types.firstIndex(where: { $0 == .string || $0 == .rtf || $0 == .html })
+        return text.map { img < $0 } ?? true
+    }
+
+    /// The copied picture as PNG.
+    static func pngData(_ pb: NSPasteboard) -> Data? {
+        if let d = pb.data(forType: .png), !d.isEmpty { return d }
+        guard let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    /// A picture copied on the other side (its PNG file, fetched): onto the pasteboard as PNG and
+    /// TIFF (what older apps read). False when it can't be read.
+    @discardableResult
+    func applyImage(pngPath: String) -> Bool {
+        guard let png = FileManager.default.contents(atPath: pngPath) else { return false }
+        return applyImage(png: png)
+    }
+
+    /// `applyImage(pngPath:)` with the PNG's bytes.
+    @discardableResult
+    func applyImage(png: Data) -> Bool {
+        guard !png.isEmpty else { return false }
+        let tiff = NSBitmapImageRep(data: png)?.tiffRepresentation
+        onMain { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.writePicture(png, tiff: tiff)
+            png.withUnsafeBytes { b in
+                uulan_clip_remote(self.watch, 2, b.bindMemory(to: UInt8.self).baseAddress, b.count)
+            }
         }
-        // 同时存在非空纯文本时：若带有富文本/表格类型，优先保留文本同步（如 Excel / Numbers 复制表格）
-        let allTypes = Set(items.flatMap(\.types))
-        if !allTypes.isDisjoint(with: Self.richTextOrTableTypes) {
-            return nil
-        }
-        if directPng != nil {
-            return payload
-        }
-        if let firstTypes = items.first?.types,
-           let imgIdx = firstTypes.firstIndex(where: { Self.imageTypes.contains($0) }),
-           let strIdx = firstTypes.firstIndex(of: .string),
-           imgIdx < strIdx {
-            return payload
-        }
-        return nil
+        return true
+    }
+
+    private func writePicture(_ png: Data, tiff: Data?) {
+        pb.clearContents()
+        pb.declareTypes(tiff == nil ? [.png] : [.png, .tiff], owner: nil)
+        pb.setData(png, forType: .png)
+        if let tiff { pb.setData(tiff, forType: .tiff) }
+        lastChange = pb.changeCount
+        ownFiles = -1
     }
 
     /// Text that arrived from the other side.
     func apply(_ text: String) {
         onMain { [weak self] in
             guard let self else { return }
-            self.imageProvider = nil
             self.pb.clearContents()
             self.pb.setString(text, forType: .string)
+            uulan_clip_remote(self.watch, 3, nil, 0)
             self.lastChange = self.pb.changeCount
             self.ownFiles = -1
-            self.announcedLocalFiles = false
         }
-    }
-
-    /// 对端同步过来的 PNG 图片：直接写入 `.png`，并按需提供 `.tiff` 兼容老应用，严格防回环。
-    func applyImage(_ pngData: Data) {
-        guard !pngData.isEmpty, ClipboardImageCodec.isPNG(pngData) else { return }
-        onMain { [weak self] in
-            self?.writeImageNow(pngData)
-        }
-    }
-
-    fileprivate func writeImageNow(_ pngData: Data) {
-        let item = NSPasteboardItem()
-        let provider = LazyTiffPasteboardProvider(pngData: pngData)
-        item.setData(pngData, forType: .png)
-        item.setDataProvider(provider, forTypes: [.tiff])
-        pb.clearContents()
-        pb.writeObjects([item])
-        imageProvider = provider
-        lastChange = pb.changeCount
-        ownFiles = -1
-        announcedLocalFiles = false
-    }
-
-    fileprivate func pollNowForTest() {
-        poll()
-    }
-
-    fileprivate func syncLastChangeForTest() {
-        lastChange = pb.changeCount
     }
 
     /// Main thread, right after we wrote the pasteboard ourselves: not a copy to sync. `stagedFiles`:
     /// files offered from the other side, taken off the pasteboard again when the session ends.
     func markOwn(stagedFiles: Bool = false) {
-        imageProvider = nil
         lastChange = pb.changeCount
+        uulan_clip_remote(watch, 1, nil, 0)
         if stagedFiles {
             ownFiles = lastChange
-            announcedLocalFiles = false
         }
     }
 }
@@ -534,151 +402,4 @@ final class RemoteClipFilesOffer: NSObject, NSPasteboardItemDataProvider {
             }
         }
     }
-}
-
-/// macOS 剪贴板图片自测入口（由 `cargo test -p uulan` 调用，使用隔离命名剪贴板，不污染系统剪贴板）。
-/// 成功返回 nil；失败返回错误信息 C 字符串（由调用方用 `ls_free` 释放）。
-@_cdecl("ls_clipboard_image_selftest")
-public func ls_clipboard_image_selftest() -> UnsafeMutablePointer<CChar>? {
-    func fail(_ msg: String) -> UnsafeMutablePointer<CChar>? { strdup(msg) }
-
-    // 1. 生成一张 4x3 RGBA 真实测试 PNG（带 144 DPI 模拟 Retina）
-    let width = 4, height = 3
-    let cs = CGColorSpaceCreateDeviceRGB()
-    var pixels = [UInt8](repeating: 0, count: width * height * 4)
-    for i in 0..<(width * height) {
-        pixels[i * 4 + 0] = UInt8((i * 20) & 0xFF)
-        pixels[i * 4 + 1] = 0x80
-        pixels[i * 4 + 2] = 0xC0
-        pixels[i * 4 + 3] = 0xFF
-    }
-    guard let ctx = CGContext(
-        data: &pixels, width: width, height: height, bitsPerComponent: 8,
-        bytesPerRow: width * 4, space: cs,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    ), let cg = ctx.makeImage() else {
-        return fail("无法创建测试 CGImage")
-    }
-    let rawPngBuf = NSMutableData()
-    guard let dst = CGImageDestinationCreateWithData(rawPngBuf, UTType.png.identifier as CFString, 1, nil) else {
-        return fail("无法创建 PNG 编码器")
-    }
-    let dpiProps: [CFString: Any] = [kCGImagePropertyDPIWidth: 144, kCGImagePropertyDPIHeight: 144]
-    CGImageDestinationAddImage(dst, cg, dpiProps as CFDictionary)
-    guard CGImageDestinationFinalize(dst) else { return fail("无法生成测试 PNG") }
-    let samplePng = rawPngBuf as Data
-    guard ClipboardImageCodec.isPNG(samplePng) else { return fail("生成的 PNG 魔数校验失败") }
-
-    // 2. 验证 PNG <-> TIFF 往返转码及尺寸保留
-    guard let sampleTiff = ClipboardImageCodec.pngToTIFF(samplePng), !sampleTiff.isEmpty else {
-        return fail("PNG -> TIFF 转换失败")
-    }
-    guard let backPng = ClipboardImageCodec.toPNG(sampleTiff), ClipboardImageCodec.isPNG(backPng) else {
-        return fail("TIFF -> PNG 转换失败")
-    }
-    guard let src = CGImageSourceCreateWithData(backPng as CFData, nil),
-          let backImg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-          backImg.width == width && backImg.height == height
-    else {
-        return fail("TIFF -> PNG 像素尺寸未保留")
-    }
-
-    // 3. 验证 ClipImageReassembler 多片重组与新图打断
-    var rx = ClipImageReassembler()
-    let bigPng = samplePng + Data(repeating: 0x5A, count: P.clipImageChunk + 321)
-    var off = 0
-    var reassembled: Data?
-    while off < bigPng.count {
-        let end = min(off + P.clipImageChunk, bigPng.count)
-        var w = Writer(capacity: 12 + (end - off))
-        w.u32(1); w.u32(UInt32(bigPng.count)); w.u32(UInt32(off))
-        w.raw(bigPng[off..<end])
-        reassembled = rx.push(w.bytes)
-        off = end
-    }
-    guard reassembled == bigPng else { return fail("ClipImageReassembler 多片重组结果不匹配") }
-
-    // 4. 隔离命名 NSPasteboard 验证 applyImage 写入与防回环 + 各场景采集优先级
-    let pb = NSPasteboard(name: NSPasteboard.Name("uulan.selftest.clipimg.\(getpid()).\(UUID().uuidString)"))
-    defer { pb.releaseGlobally() }
-
-    var gotTexts: [String] = []
-    var gotImages: [Data] = []
-    var gotFiles: [[String]] = []
-    let sync = ClipboardSync(
-        pasteboard: pb,
-        send: { gotTexts.append($0) },
-        sendImage: { if let d = $0.toPNG() { gotImages.append(d) } },
-        sendFiles: { gotFiles.append($0) }
-    )
-    sync.syncLastChangeForTest()
-
-    // 4a. writeImageNow 写入 PNG + 懒提供 TIFF，并校验不回环
-    sync.writeImageNow(samplePng)
-    guard pb.data(forType: .png) == samplePng else { return fail("applyImage 写入的 .png 数据不匹配") }
-    guard let lazyTiff = pb.data(forType: .tiff), !lazyTiff.isEmpty else { return fail("applyImage 按需 .tiff 提供失败") }
-    guard let nsImg = NSImage(pasteboard: pb), nsImg.representations.first?.pixelsWide == width else {
-        return fail("NSImage(pasteboard:) 无法读取写入的图片")
-    }
-    sync.pollNowForTest()
-    guard gotImages.isEmpty && gotTexts.isEmpty && gotFiles.isEmpty else {
-        return fail("applyImage 写入后发生回环")
-    }
-
-    // 4b. 模拟 iShot 拷贝纯 PNG 截图
-    pb.clearContents()
-    pb.setData(samplePng, forType: .png)
-    sync.pollNowForTest()
-    guard gotImages.count == 1 && gotImages[0] == samplePng && gotTexts.isEmpty && gotFiles.isEmpty else {
-        return fail("纯 PNG 截图未能触发 sendImage")
-    }
-
-    // 4c. 模拟截图软件仅写 TIFF
-    gotImages.removeAll()
-    pb.clearContents()
-    pb.setData(sampleTiff, forType: .tiff)
-    sync.pollNowForTest()
-    guard gotImages.count == 1 && ClipboardImageCodec.isPNG(gotImages[0]) else {
-        return fail("纯 TIFF 截图未能转码并触发 sendImage")
-    }
-
-    // 4d. 模拟非 Finder 截图工具同时写临时 fileURL + public.png
-    gotImages.removeAll(); gotFiles.removeAll()
-    let tmpItem = NSPasteboardItem()
-    tmpItem.setString(URL(fileURLWithPath: "/tmp/ishot-temp.png").absoluteString, forType: .fileURL)
-    tmpItem.setData(samplePng, forType: .png)
-    pb.clearContents()
-    pb.writeObjects([tmpItem])
-    sync.pollNowForTest()
-    guard gotImages.count == 1 && gotFiles.isEmpty else {
-        return fail("非 Finder 临时 fileURL + PNG 未优先识别为图片")
-    }
-
-    // 4e. 模拟 Finder 复制文件（含 com.apple.finder.noderef）
-    gotImages.removeAll(); gotFiles.removeAll()
-    let finderItem = NSPasteboardItem()
-    finderItem.setString(URL(fileURLWithPath: "/tmp/photo.png").absoluteString, forType: .fileURL)
-    finderItem.setData(Data([1, 2, 3]), forType: NSPasteboard.PasteboardType("com.apple.finder.noderef"))
-    finderItem.setData(sampleTiff, forType: .tiff)
-    pb.clearContents()
-    pb.writeObjects([finderItem])
-    sync.pollNowForTest()
-    guard gotFiles.count == 1 && gotFiles[0] == ["/tmp/photo.png"] && gotImages.isEmpty else {
-        return fail("Finder 复制文件未走文件剪贴板")
-    }
-
-    // 4f. 模拟 Excel / Numbers 复制表格（同时有 .string + .tabularText + .tiff）
-    gotImages.removeAll(); gotTexts.removeAll()
-    let excelItem = NSPasteboardItem()
-    excelItem.setString("A\tB\n1\t2", forType: .string)
-    excelItem.setString("A\tB\n1\t2", forType: .tabularText)
-    excelItem.setData(sampleTiff, forType: .tiff)
-    pb.clearContents()
-    pb.writeObjects([excelItem])
-    sync.pollNowForTest()
-    guard gotTexts == ["A\tB\n1\t2"] && gotImages.isEmpty else {
-        return fail("表格复制被误判为图片而非文本")
-    }
-
-    return nil
 }

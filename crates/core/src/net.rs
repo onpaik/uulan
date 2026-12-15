@@ -42,6 +42,8 @@ pub struct Params {
     /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
     /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
+    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
+    pub regions: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +75,10 @@ pub struct SessionInfo {
     pub host_name: String,
     /// OS_MAC / OS_WINDOWS (HelloAck trailer).
     pub host_os: u8,
+    /// CAP_* bits (HelloAck trailer after the OS; `legacy_caps` for older hosts).
+    pub caps: u32,
+    /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
+    pub regions: bool,
 }
 
 impl SessionInfo {
@@ -84,6 +90,8 @@ impl SessionInfo {
 pub struct Frame {
     pub id: u32,
     pub key: bool,
+    /// A region packet (`regions::Update`), not an access unit.
+    pub region: bool,
     pub data: Vec<u8>,
     /// Capture time translated to the client clock (None until clock sync converges).
     pub capture_us: Option<u64>,
@@ -104,8 +112,6 @@ pub enum Event {
     Clipboard(String),
     /// Files were copied on the host (F_FILE_CLIP).
     ClipboardFiles(crate::files::ClipFiles),
-    /// 对端复制了图片（完整 PNG 字节流）。
-    ClipboardImage(Vec<u8>),
     StreamTargets {
         #[allow(dead_code)]
         reason: u8,
@@ -130,6 +136,8 @@ pub enum Event {
     HostError { retry: bool, text: String },
     /// The host's chroma subsampling changed mid-session (T_CHROMA): false = 4:2:0, true = 4:4:4.
     Chroma(bool),
+    /// Something the user should know; the session goes on.
+    Notice(String),
     Disconnected(String),
 }
 
@@ -231,6 +239,19 @@ impl Drop for Closer {
 const MAX_TELEM_SAMPLES: usize = 512;
 const KEYFRAME_COOLDOWN_US: u64 = 200_000;
 const NACK_TRIES: u8 = u8::MAX;
+
+/// Full-size video packets missing this long, while this many heartbeats arrived: the network
+/// drops them for their size, so ask for small ones.
+const BIG_LOST_US: u64 = 800_000;
+const BIG_LOST_HEARTBEATS: u32 = 15;
+/// A host asked for small packets that still sent none after this long doesn't know how.
+const SMALL_ANSWER_US: u64 = 3_000_000;
+
+/// Hosts that needed small packets since this process started: asked for right away next time.
+static SMALL_PACKET_HOSTS: Mutex<Vec<std::net::IpAddr>> = Mutex::new(Vec::new());
+
+const SMALL_PACKETS_UNSUPPORTED: &str = "收得到对方的小数据包，但画面的大数据包全被网络丢掉了（常见于 VPN、隧道这类 MTU 偏小的线路）。\
+     需要改用小包传画面，对方的 uulan 版本较旧还不支持，请把对方更新到最新版";
 
 #[derive(Default)]
 struct TelemetrySamples {
@@ -573,10 +594,6 @@ pub struct InputSender {
     /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
     /// Some(None) = cleared/black, Some(Some(h)) = sent that picture).
     sent_privacy_image: Mutex<Option<Option<u64>>>,
-    /// 剪贴板发送代际（用于新复制到来时中止旧图片剩余分片）。
-    clip_send_gen: AtomicU64,
-    /// 剪贴板图片单调递增序号（非 0）。
-    clip_image_id: AtomicU32,
 }
 
 impl InputSender {
@@ -588,6 +605,11 @@ impl InputSender {
         if let Ok(tx) = self.tcp.lock() {
             let _ = tx.send(buf);
         }
+    }
+
+    /// T_SMALL_PACKETS.
+    fn small_packets(&self) {
+        self.tcp_send(T_SMALL_PACKETS, &[1]);
     }
 
     pub fn mouse_move(&self, x: u16, y: u16) {
@@ -626,7 +648,6 @@ impl InputSender {
 
     /// Plain text for the remote clipboard.
     pub fn clipboard(&self, text: &str) {
-        self.clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut w = Writer::with_capacity(text.len() + 1);
         w.u8(CLIP_TEXT).bytes(text.as_bytes());
         if w.0.len() < (1 << 20) - 16 {
@@ -637,33 +658,9 @@ impl InputSender {
     /// Announce copied files on the viewer's clipboard to the host (T_CLIPBOARD format 1).
     /// Only effective when `SessionInfo::file_clip_bidir` is true.
     pub fn clipboard_files(&self, clip: &crate::files::ClipFiles) {
-        self.clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let payload = clip.encode();
         if payload.len() < (1 << 20) - 16 {
             self.tcp_send(T_CLIPBOARD, &payload);
-        }
-    }
-
-    /// 分片发送剪贴板 PNG 图片到被控端（T_CLIPBOARD format 2）。
-    pub fn clipboard_image(&self, png: &[u8]) {
-        if png.is_empty() || png.len() > CLIP_IMAGE_MAX || !is_png(png) {
-            return;
-        }
-        let gen = self.clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
-        let mut id = self.clip_image_id.fetch_add(1, Relaxed).wrapping_add(1);
-        if id == 0 {
-            id = self.clip_image_id.fetch_add(1, Relaxed).wrapping_add(1);
-        }
-        let total = png.len() as u32;
-        let mut offset = 0usize;
-        while offset < png.len() {
-            if self.clip_send_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                return;
-            }
-            let end = (offset + CLIP_IMAGE_CHUNK).min(png.len());
-            let payload = encode_clip_image_chunk(id, total, offset as u32, &png[offset..end]);
-            self.tcp_send(T_CLIPBOARD, &payload);
-            offset = end;
         }
     }
 
@@ -810,12 +807,18 @@ impl InputSender {
     }
 
     /// Privacy screen on the host (PRIVACY_MODE_*): its own displays go black (or show the
-    /// viewer's picture) or go dark; the stream doesn't.
-    pub fn privacy(&self, mode: u8) {
+    /// viewer's picture) or go dark; the stream doesn't. `screen`: for PRIVACY_MODE_DISPLAYS_OFF,
+    /// the virtual monitor a Windows host shows meanwhile (超级屏); None: this viewer's screen.
+    pub fn privacy(&self, mode: u8, screen: Option<crate::session::Screen>) {
         if mode != PRIVACY_MODE_OFF {
             self.sync_privacy_image();
         }
-        self.tcp_send(T_PRIVACY, &[mode]);
+        let mut w = Writer::with_capacity(8);
+        w.u8(mode);
+        if let Some((width, height, scale)) = screen.filter(|_| mode == PRIVACY_MODE_DISPLAYS_OFF) {
+            w.u16(width).u16(height).u16(scale);
+        }
+        self.tcp_send(T_PRIVACY, &w.0);
     }
 
     /// Ask the host to send the files on its clipboard (over the file connection).
@@ -946,12 +949,17 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() {
+    if viewport.is_some() || screen.is_some() || p.regions {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if let Some((sw, sh, scale)) = screen {
+    if screen.is_some() || p.regions {
+        let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
+    }
+    // The stream trailer: the HelloAck then ends with what was granted.
+    if p.regions {
+        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS);
     }
     w.0
 }
@@ -998,6 +1006,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             displays: Vec::new(),
             host_name: String::new(),
             host_os: OS_MAC,
+            caps: 0,
+            regions: false,
         })
         .and_then(|mut info| {
             let granted = r.u8()?;
@@ -1013,6 +1023,9 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.displays = read_displays(&mut r)?;
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
+            info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
+            let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
+            info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
             Some(info)
         })
     };
@@ -1074,8 +1087,6 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         // Ctrl<->Win only makes Ctrl+C mean Cmd+C on a Mac; a Windows host gets keys as they are.
         swap_ctrl_cmd: AtomicBool::new(p.swap_ctrl_cmd && info.host_os == OS_MAC),
         sent_privacy_image: Mutex::new(None),
-        clip_send_gen: AtomicU64::new(0),
-        clip_image_id: AtomicU32::new(0),
     });
 
     let (ev_tx, ev_rx) = channel();
@@ -1083,6 +1094,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         let _ = ev_tx.send(ev);
     }
 
+    let notices = ev_tx.clone();
     {
         let mut tcp = tcp;
         let stop = stop.clone();
@@ -1091,7 +1103,6 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             raise_thread_priority();
             let mut last_targets_rev: Option<u32> = None;
-            let mut clip_image_rx = ClipImageRx::default();
             let reason = loop {
                 if stop.load(Relaxed) {
                     return; // closed on purpose: no Disconnected event
@@ -1102,27 +1113,6 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                             let mut r = Reader::new(&body);
                             if let (Some(w), Some(h), Some(id)) = (r.u16(), r.u16(), r.u32()) {
                                 stats.pending_size.store((w as u64) << 48 | (h as u64) << 32 | id as u64, Relaxed);
-                            }
-                            continue;
-                        }
-                        if ty == T_CLIPBOARD {
-                            let mut r = Reader::new(&body);
-                            let ev = match r.u8() {
-                                Some(CLIP_IMAGE) => clip_image_rx.push(r.rest()).map(Event::ClipboardImage),
-                                Some(CLIP_TEXT) => {
-                                    clip_image_rx.reset();
-                                    Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned()))
-                                }
-                                Some(CLIP_FILES) => {
-                                    clip_image_rx.reset();
-                                    crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles)
-                                }
-                                _ => None,
-                            };
-                            if let Some(ev) = ev {
-                                if ev_tx.send(ev).is_err() {
-                                    break "receiver gone".to_string();
-                                }
                             }
                             continue;
                         }
@@ -1154,7 +1144,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
-    let (rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop);
+    let (mut rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
+    rx.regions = info.regions;
+    if std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
+        rx.ask_small_packets(now_us());
+    }
     let frame_sink = rx.sink_slot.clone();
     std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
 
@@ -1231,7 +1225,9 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
         }
         T_CLIPBOARD => match r.u8()? {
             CLIP_TEXT => Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned())),
-            CLIP_FILES => crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles),
+            f @ (CLIP_FILES | CLIP_IMAGE) => {
+                crate::files::ClipFiles::decode_msg(&[&[f][..], r.rest()].concat()).map(Event::ClipboardFiles)
+            }
             _ => None,
         },
         T_PRIVACY => Some(Event::Privacy(r.u8()?)),
@@ -1253,6 +1249,8 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
 /// One frame being reassembled. `count == 0` means "known missing, no packet seen yet".
 struct Asm {
     count: u16,
+    /// Bytes per fragment (all but the last).
+    unit: usize,
     got: u16,
     have: Vec<bool>,
     counted_missing: Vec<bool>,
@@ -1260,6 +1258,7 @@ struct Asm {
     data: Vec<u8>,
     last_len: usize,
     key: bool,
+    region: bool,
     cap: u64,
     first_seen: u64,
     last_nack: u64,
@@ -1281,6 +1280,7 @@ impl Asm {
     fn placeholder(now: u64, alive: u64) -> Self {
         Asm {
             count: 0,
+            unit: MAX_PAYLOAD,
             got: 0,
             have: Vec::new(),
             counted_missing: Vec::new(),
@@ -1288,6 +1288,7 @@ impl Asm {
             data: Vec::new(),
             last_len: 0,
             key: false,
+            region: false,
             cap: 0,
             first_seen: now,
             last_nack: 0,
@@ -1300,13 +1301,14 @@ impl Asm {
             nack_tries: Vec::new(),
         }
     }
-    fn init(&mut self, count: u16, stats: &Stats) {
+    fn init(&mut self, count: u16, unit: usize, stats: &Stats) {
         self.count = count;
+        self.unit = unit;
         self.have = vec![false; count as usize];
         self.counted_missing = vec![self.whole_frame_missed; count as usize];
         self.nacked_at = vec![0; count as usize];
         self.nack_tries = vec![0; count as usize];
-        self.data = vec![0; count as usize * MAX_PAYLOAD];
+        self.data = vec![0; count as usize * unit];
         stats.add_pkts_expected(count as u32, self.big());
         if self.whole_frame_missed {
             stats.add_pkts_missing_orig(count as u32, self.big());
@@ -1334,6 +1336,8 @@ impl Asm {
 }
 
 struct UdpRx {
+    /// Region packets were granted: others are dropped.
+    regions: bool,
     sock: UdpSocket,
     host: SocketAddr,
     token: u32,
@@ -1377,8 +1381,19 @@ struct UdpRx {
     clock: Arc<ClockSync>,
     audio: Arc<AudioQueue>,
     stop: Arc<AtomicBool>,
+    notices: Sender<Event>,
+    /// A full-size fragment is missing since then and none has arrived after it (0 = none is), and
+    /// the heartbeats received meanwhile.
+    big_lost_us: u64,
+    big_lost_heartbeats: u32,
+    /// When the host was asked for small packets (0 = it wasn't), and whether it sent some.
+    small_asked_us: u64,
+    small_seen: bool,
+    small_told: bool,
     /// Debug: drop this fraction of incoming video packets (UULAN_DROP=percent).
     drop_rate: f64,
+    /// Debug: drop video packets that don't fit this MTU (UULAN_MTU=bytes).
+    mtu: usize,
     rng: u64,
 }
 
@@ -1395,9 +1410,11 @@ impl UdpRx {
         input: Arc<InputSender>,
         audio: Arc<AudioQueue>,
         stop: Arc<AtomicBool>,
+        notices: Sender<Event>,
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
         let rx = UdpRx {
+            regions: false,
             sock,
             host,
             token,
@@ -1429,6 +1446,13 @@ impl UdpRx {
             clock: Arc::new(ClockSync::default()),
             audio,
             stop,
+            notices,
+            big_lost_us: 0,
+            big_lost_heartbeats: 0,
+            small_asked_us: 0,
+            small_seen: false,
+            small_told: false,
+            mtu: std::env::var("UULAN_MTU").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
         };
@@ -1457,6 +1481,37 @@ impl UdpRx {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng % 1_000_000) as f64 / 1_000_000.0 < self.drop_rate
+    }
+
+    fn ask_small_packets(&mut self, now: u64) {
+        self.small_asked_us = now.max(1);
+        self.input.small_packets();
+    }
+
+    /// Full-size fragments are known to be missing (NACKed, or frames nothing came of).
+    fn note_big_lost(&mut self, now: u64) {
+        if self.big_lost_us == 0 {
+            self.big_lost_us = now.max(1);
+            self.big_lost_heartbeats = 0;
+        }
+    }
+
+    /// A path with a small MTU (VPN, tunnel) can drop every full-size packet without a word: the
+    /// connection is up and small packets arrive, but the picture stays black. Ask for small ones.
+    fn check_packet_size(&mut self, now: u64) {
+        if self.big_lost_us == 0 || self.small_seen {
+            return;
+        }
+        if self.small_asked_us == 0 {
+            if now.saturating_sub(self.big_lost_us) >= BIG_LOST_US && self.big_lost_heartbeats >= BIG_LOST_HEARTBEATS {
+                crumb("full-size video packets never arrive, small ones do: asking for small packets");
+                self.ask_small_packets(now);
+            }
+        } else if !self.small_told && now.saturating_sub(self.small_asked_us.max(self.big_lost_us)) >= SMALL_ANSWER_US {
+            self.small_told = true;
+            crumb("the host doesn't know small packets");
+            let _ = self.notices.send(Event::Notice(SMALL_PACKETS_UNSUPPORTED.into()));
+        }
     }
 
     fn send_hello(&mut self, now: u64) {
@@ -1609,12 +1664,12 @@ impl UdpRx {
         self.last_rx_us = rx_now;
         match ty {
             U_VIDEO => {
-                if self.simulated_loss() {
+                if self.simulated_loss() || p.len() + 28 > self.mtu {
                     return;
                 }
                 let (Some(fid), Some(idx), Some(count), Some(cap)) = (r.u32(), r.u16(), r.u16(), r.u64()) else { return };
                 let payload = r.rest();
-                self.on_video(fid, idx, count, flags & 1 != 0, cap, payload);
+                self.on_video(fid, idx, count, flags, cap, payload);
             }
             U_PONG => {
                 let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else { return };
@@ -1646,6 +1701,7 @@ impl UdpRx {
                 self.audio.push(seq, rate, ch as u16, pcm);
             }
             U_HEARTBEAT => {
+                self.big_lost_heartbeats = self.big_lost_heartbeats.saturating_add(1);
                 if let Some(last) = r.u32() {
                     if last > 0 && self.first_activity_us == 0 {
                         self.first_activity_us = now_us();
@@ -1662,9 +1718,24 @@ impl UdpRx {
         }
     }
 
-    fn on_video(&mut self, fid: u32, idx: u16, count: u16, key: bool, cap: u64, payload: &[u8]) {
-        if count == 0 || idx >= count || payload.len() > MAX_PAYLOAD {
+    fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
+        let key = flags & VIDEO_F_KEY != 0;
+        let small = flags & VIDEO_F_SMALL != 0;
+        let region = flags & VIDEO_F_REGION != 0;
+        let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        if count == 0 || idx >= count || payload.len() > unit || (region && (key || !self.regions)) {
             return;
+        }
+        if small {
+            if !self.small_seen {
+                self.small_seen = true;
+                let mut hosts = SMALL_PACKET_HOSTS.lock().unwrap();
+                if !hosts.contains(&self.host.ip()) {
+                    hosts.push(self.host.ip());
+                }
+            }
+        } else if payload.len() == MAX_PAYLOAD {
+            self.big_lost_us = 0;
         }
         if let Some(n) = self.next {
             if fid < n {
@@ -1683,14 +1754,14 @@ impl UdpRx {
         let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
         let mut repair = None;
         if a.count == 0 {
-            a.init(count, &self.stats);
+            a.init(count, unit, &self.stats);
             // First fragment of a frame we NACKed whole: a repair-delay sample.
             if a.last_nack != 0 {
                 repair = Some(alive.saturating_sub(a.last_nack));
             }
         }
         let i = idx as usize;
-        if a.count != count || a.have[i] {
+        if a.count != count || a.unit != unit || a.have[i] || (a.got > 0 && (a.key != key || a.region != region)) {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -1701,8 +1772,9 @@ impl UdpRx {
         a.hi = a.hi.max(idx + 1);
         a.last_rx_alive = alive;
         a.key = key;
+        a.region = region;
         a.cap = cap;
-        let off = i * MAX_PAYLOAD;
+        let off = i * unit;
         a.data[off..off + payload.len()].copy_from_slice(payload);
         if idx == count - 1 {
             a.last_len = payload.len();
@@ -1768,7 +1840,7 @@ impl UdpRx {
     }
 
     fn deliver(&mut self, id: u32, a: Asm, now: u64) {
-        let len = (a.count as usize - 1) * MAX_PAYLOAD + a.last_len;
+        let len = (a.count as usize - 1) * a.unit + a.last_len;
         let mut data = a.data;
         data.truncate(len);
         let first_pkt_us = a.first_seen;
@@ -1787,7 +1859,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame { id, key: a.key, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -1845,6 +1917,7 @@ impl UdpRx {
                 };
                 if stall {
                     self.input.request_keyframe_throttled();
+                    self.note_big_lost(now);
                 }
             }
         }
@@ -1861,6 +1934,7 @@ impl UdpRx {
         let tail_stall = (2 * rtt).max(3000);
         let max_seen = self.max_seen;
         let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
+        let mut big_lost = false;
         for (id, a) in self.frames.iter_mut() {
             if a.complete() {
                 continue;
@@ -1913,11 +1987,16 @@ impl UdpRx {
             }
             self.stats.add_pkts_missing_orig(newly, a.big());
             if !missing.is_empty() {
+                big_lost |= missing[0] + 1 < a.count;
                 a.last_nack = alive;
                 a.nacks = a.nacks.saturating_add(1);
                 nacks.push((*id, missing));
             }
         }
+        if !nacks.is_empty() && big_lost {
+            self.note_big_lost(now);
+        }
+        self.check_packet_size(now);
         for (id, missing) in nacks {
             let mut w = Writer::with_capacity(16 + missing.len() * 2);
             w.udp_header(U_NACK, 0, self.token).u32(id).u16(missing.len() as u16);
@@ -1980,13 +2059,21 @@ mod tests {
 
     /// A receiver whose host is a socket of the test's: its NACKs arrive there.
     fn receiver() -> (UdpRx, UdpSocket, Receiver<Frame>) {
+        let (rx, host, frames, _, _) = receiver_with_control();
+        (rx, host, frames)
+    }
+
+    /// Also what it sends over TCP, and its events.
+    #[allow(clippy::type_complexity)]
+    fn receiver_with_control() -> (UdpRx, UdpSocket, Receiver<Frame>, Receiver<Vec<u8>>, Receiver<Event>) {
         let host = UdpSocket::bind("127.0.0.1:0").unwrap();
         // Loopback packets arrive through the kernel's input thread, not during `send_to`.
         host.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
         let stats = Arc::new(Stats::default());
         stats.video_ready.store(true, Relaxed);
+        let ((tcp, control), (ev_tx, events)) = (channel(), channel());
         let input = Arc::new(InputSender {
-            tcp: Mutex::new(channel().0),
+            tcp: Mutex::new(tcp),
             udp: UdpSocket::bind("127.0.0.1:0").unwrap(),
             host_udp: host.local_addr().unwrap(),
             token: TOKEN,
@@ -1996,12 +2083,10 @@ mod tests {
             last_kf_req_us: AtomicU64::new(0),
             swap_ctrl_cmd: AtomicBool::new(false),
             sent_privacy_image: Mutex::new(None),
-            clip_send_gen: AtomicU64::new(0),
-            clip_image_id: AtomicU32::new(0),
         });
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());
-        (rx, host, frames)
+        let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default(), ev_tx);
+        (rx, host, frames, control, events)
     }
 
     fn video(fid: u32, idx: u16, count: u16, key: bool) -> Vec<u8> {
@@ -2009,6 +2094,90 @@ mod tests {
         w.udp_header(U_VIDEO, key as u8, TOKEN).u32(fid).u16(idx).u16(count).u64(0);
         w.0.extend_from_slice(&[0x55; 100]);
         w.0
+    }
+
+    /// Fragment `idx` of `data` cut into `unit`-byte fragments.
+    fn fragment(fid: u32, idx: usize, data: &[u8], unit: usize) -> Vec<u8> {
+        let mut w = Writer::with_capacity(24 + unit);
+        let flags = VIDEO_F_KEY | if unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        w.udp_header(U_VIDEO, flags, TOKEN).u32(fid).u16(idx as u16).u16(data.len().div_ceil(unit) as u16).u64(0);
+        w.0.extend_from_slice(&data[idx * unit..((idx + 1) * unit).min(data.len())]);
+        w.0
+    }
+
+    /// The path drops what doesn't fit a 1280-byte MTU, for `ms`: keyframes of `data` come, only
+    /// their last fragment gets through, and a heartbeat follows each. One every 16 ms by a clock
+    /// of its own, from `start` at frame 0: a busy computer's sleeps took too long to count on.
+    fn black_hole(rx: &mut UdpRx, data: &[u8], start: u64, first: u32, ms: u64) -> u32 {
+        rx.mtu = 1280;
+        let end = first + (ms / 16) as u32;
+        for fid in first..end {
+            for i in 0..data.len().div_ceil(MAX_PAYLOAD) {
+                recv(rx, &fragment(fid, i, data, MAX_PAYLOAD));
+            }
+            recv(rx, &heartbeat(fid));
+            rx.tick(start + fid as u64 * 16_000);
+        }
+        end
+    }
+
+    fn asked_for_small(control: &Receiver<Vec<u8>>) -> bool {
+        control.try_iter().any(|m| m[4..] == [T_SMALL_PACKETS, 1])
+    }
+
+    #[test]
+    fn small_mtu_path_gets_small_packets() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+        let (mut rx, _host, frames, control, events) = receiver_with_control();
+        let start = now_us();
+        let fid = black_hole(&mut rx, &data, start, 1, 600);
+        assert!(!asked_for_small(&control), "too early");
+        let fid = black_hole(&mut rx, &data, start, fid, 400);
+        assert!(asked_for_small(&control));
+        assert!(frames.try_recv().is_err());
+        // The host does as asked: the whole picture arrives, byte for byte (last fragment first).
+        for i in (0..data.len().div_ceil(SMALL_PAYLOAD)).rev() {
+            recv(&mut rx, &fragment(fid, i, &data, SMALL_PAYLOAD));
+        }
+        assert_eq!(frames.try_recv().expect("a frame").data, data);
+        rx.small_asked_us = 1; // long ago
+        rx.tick(now_us());
+        assert!(events.try_recv().is_err(), "nothing to tell");
+    }
+
+    #[test]
+    fn old_host_without_small_packets_is_reported_once() {
+        let data = vec![9u8; 5000];
+        let (mut rx, _host, _frames, control, events) = receiver_with_control();
+        black_hole(&mut rx, &data, now_us(), 1, 1000);
+        assert!(asked_for_small(&control));
+        rx.small_asked_us = 1; // three seconds ago and more
+        rx.big_lost_us = 1;
+        std::thread::sleep(Duration::from_millis(5));
+        let late = now_us() + SMALL_ANSWER_US;
+        rx.check_packet_size(late);
+        rx.check_packet_size(late);
+        assert!(matches!(events.try_recv(), Ok(Event::Notice(t)) if t.contains("更新")));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn ordinary_loss_keeps_full_size_packets() {
+        let data = vec![3u8; 5000];
+        let (mut rx, _host, _frames, control, _events) = receiver_with_control();
+        // Every frame loses its second fragment for good, the others arrive.
+        let until = now_us() + 1_100_000;
+        let mut fid = 1;
+        while now_us() < until {
+            for i in [0, 2, 3] {
+                recv(&mut rx, &fragment(fid, i, &data, MAX_PAYLOAD));
+            }
+            recv(&mut rx, &heartbeat(fid));
+            rx.tick(now_us());
+            fid += 1;
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(!asked_for_small(&control));
     }
 
     fn heartbeat(fid: u32) -> Vec<u8> {
@@ -2152,12 +2321,23 @@ mod tests {
             tops: vec![("报告.pdf".into(), false), ("目录".into(), true)],
             files: Some(3),
             total: Some(5u64 << 30),
+            image: false,
         };
         let encoded = clip.encode();
         match parse_event(T_CLIPBOARD, &encoded) {
             Some(Event::ClipboardFiles(c)) => assert_eq!(c, clip),
             other => panic!("unexpected event: {}", other.is_some()),
         }
+        let shelf = crate::files::Shelf::default();
+        let png = b"\x89PNG\r\n\x1a\nnot really";
+        let image = shelf.offer_image(png).expect("offered");
+        assert!(image.image && image.total == Some(png.len() as u64));
+        assert_eq!(image.encode()[0], CLIP_IMAGE);
+        match parse_event(T_CLIPBOARD, &image.encode()) {
+            Some(Event::ClipboardFiles(c)) => assert_eq!(c, image),
+            other => panic!("unexpected event: {}", other.is_some()),
+        }
+        shelf.clear();
         let empty = crate::files::ClipFiles::empty();
         match parse_event(T_CLIPBOARD, &empty.encode()) {
             Some(Event::ClipboardFiles(c)) => assert!(c.tops.is_empty() && c.id == 0),
@@ -2197,6 +2377,7 @@ mod tests {
             swap_ctrl_cmd: true,
             viewport: None,
             screen: None,
+            regions: false,
         }
     }
 
@@ -2299,114 +2480,5 @@ mod tests {
         let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
         assert_eq!(err.to_string(), HELLO_ACK_CLOSED);
         srv.join().unwrap();
-    }
-
-    fn fake_png(len: usize, seed: u8) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len.max(8));
-        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        for i in 8..len {
-            out.push(seed.wrapping_add((i & 0xFF) as u8));
-        }
-        out
-    }
-
-    #[test]
-    fn clip_image_reassembly_single_and_multi_chunk() {
-        let mut rx = ClipImageRx::default();
-        // 单片 PNG
-        let small = fake_png(128, 0x11);
-        let p = encode_clip_image_chunk(1, small.len() as u32, 0, &small);
-        assert_eq!(p[0], CLIP_IMAGE);
-        assert_eq!(rx.push(&p[1..]), Some(small));
-
-        // 多片 PNG（跨 3 个 64 KiB 分片）
-        let big = fake_png(CLIP_IMAGE_CHUNK * 2 + 1234, 0x42);
-        let mut got = None;
-        let mut off = 0usize;
-        while off < big.len() {
-            let end = (off + CLIP_IMAGE_CHUNK).min(big.len());
-            let pkt = encode_clip_image_chunk(2, big.len() as u32, off as u32, &big[off..end]);
-            got = rx.push(&pkt[1..]);
-            off = end;
-            if off < big.len() {
-                assert!(got.is_none());
-            }
-        }
-        assert_eq!(got, Some(big));
-    }
-
-    #[test]
-    fn clip_image_reassembly_interrupt_and_validation() {
-        let mut rx = ClipImageRx::default();
-        let img1 = fake_png(CLIP_IMAGE_CHUNK + 512, 0x10);
-        let img2 = fake_png(CLIP_IMAGE_CHUNK + 256, 0x20);
-        // 先喂图 1 的第一片，再被图 2 打断
-        let p1 = encode_clip_image_chunk(1, img1.len() as u32, 0, &img1[..CLIP_IMAGE_CHUNK]);
-        assert!(rx.push(&p1[1..]).is_none());
-        let p2a = encode_clip_image_chunk(2, img2.len() as u32, 0, &img2[..CLIP_IMAGE_CHUNK]);
-        let p2b = encode_clip_image_chunk(2, img2.len() as u32, CLIP_IMAGE_CHUNK as u32, &img2[CLIP_IMAGE_CHUNK..]);
-        assert!(rx.push(&p2a[1..]).is_none());
-        assert_eq!(rx.push(&p2b[1..]), Some(img2));
-
-        // 非 PNG 魔数应被拒绝
-        let bad = vec![0x00; 32];
-        let p_bad = encode_clip_image_chunk(3, bad.len() as u32, 0, &bad);
-        assert!(rx.push(&p_bad[1..]).is_none());
-
-        // id = 0 / 超上限 / 越界 offset 均安全拒绝
-        let ok = fake_png(64, 0x33);
-        let p_zero_id = encode_clip_image_chunk(0, ok.len() as u32, 0, &ok);
-        assert!(rx.push(&p_zero_id[1..]).is_none());
-        let p_too_big = encode_clip_image_chunk(4, (CLIP_IMAGE_MAX + 1) as u32, 0, &ok);
-        assert!(rx.push(&p_too_big[1..]).is_none());
-        let p_bad_off = encode_clip_image_chunk(5, ok.len() as u32, 32, &ok);
-        assert!(rx.push(&p_bad_off[1..]).is_none());
-    }
-
-    #[test]
-    fn clipboard_image_bidirectional_tcp_round_trip() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let h2c_png = fake_png(CLIP_IMAGE_CHUNK + 777, 0x5A);
-        let c2h_png = fake_png(CLIP_IMAGE_CHUNK + 999, 0xA5);
-        let h2c_send = h2c_png.clone();
-        let c2h_expect = c2h_png.clone();
-
-        let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let (ty, _) = read_msg(&mut s).unwrap();
-            assert_eq!(ty, T_HELLO);
-            write_msg(&mut s, T_HELLO_ACK, &hello_ack_payload()).unwrap();
-
-            // 模拟被控端分片发送 PNG 到主控端（H -> C）
-            let mut off = 0usize;
-            while off < h2c_send.len() {
-                let end = (off + CLIP_IMAGE_CHUNK).min(h2c_send.len());
-                let pkt = encode_clip_image_chunk(7, h2c_send.len() as u32, off as u32, &h2c_send[off..end]);
-                write_msg(&mut s, T_CLIPBOARD, &pkt).unwrap();
-                off = end;
-            }
-
-            // 接收主控端发来的分片 PNG（C -> H）
-            let mut rx = ClipImageRx::default();
-            loop {
-                let (ty, body) = read_msg(&mut s).unwrap();
-                if ty == T_CLIPBOARD && body.first() == Some(&CLIP_IMAGE) {
-                    if let Some(done) = rx.push(&body[1..]) {
-                        assert_eq!(done, c2h_expect);
-                        break;
-                    }
-                }
-            }
-        });
-
-        let client = connect("127.0.0.1", port, &test_params()).expect("connect should succeed");
-        match client.events.recv_timeout(Duration::from_secs(2)).unwrap() {
-            Event::ClipboardImage(got) => assert_eq!(got, h2c_png),
-            _ => panic!("expected ClipboardImage event from host"),
-        }
-        client.input.clipboard_image(&c2h_png);
-        srv.join().unwrap();
-        drop(client);
     }
 }

@@ -79,11 +79,10 @@ fn main() {
         "AVFoundation",
         "CoreMedia",
         "CoreVideo",
-        "ImageIO",
         "IOKit",
         "ScreenCaptureKit",
+        "ServiceManagement",
         "SystemConfiguration",
-        "UniformTypeIdentifiers",
         "VideoToolbox",
     ] {
         println!("cargo:rustc-link-lib=framework={f}");

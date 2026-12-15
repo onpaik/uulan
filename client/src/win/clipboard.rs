@@ -1,25 +1,10 @@
-//! Windows clipboard access: plain text (CF_UNICODETEXT), images ("PNG" + CF_DIB) and, for
-//! copy-paste of files, a file list (CF_HDROP).
+//! Windows clipboard access: plain text (CF_UNICODETEXT) and, for copy-paste of files, a file
+//! list (CF_HDROP).
 
-use crate::proto::{is_png, CLIP_IMAGE_MAX};
-use windows::core::{w, Interface};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, S_FALSE, S_OK};
-use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB, HBITMAP, HPALETTE};
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-
-const CF_BITMAP_ID: u32 = 2;
-const CF_DIB_ID: u32 = 8;
-const CF_HDROP_ID: u32 = 15;
-const CF_DIBV5_ID: u32 = 17;
-/// 防止畸形压缩炸弹：解码后单图像素缓冲上限 256 MiB。
-const MAX_DECODED_BYTES: u64 = 256 << 20;
 
 /// The clipboard may be held by another app for a moment: retry briefly.
 unsafe fn open(hwnd: HWND) -> bool {
@@ -150,305 +135,18 @@ pub fn clear(hwnd: HWND) {
 
 /// Files copied (CF_HDROP) are on the clipboard; cheap (does not open it).
 pub fn has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() }
+    unsafe { IsClipboardFormatAvailable(15).is_ok() }
 }
 
-fn png_format_id() -> u32 {
-    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
-}
-
-/// 剪贴板是否直接提供注册格式 `"PNG"`（无需打开剪贴板）。
-pub fn has_png_format() -> bool {
-    let fmt = png_format_id();
-    fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
-}
-
-/// 剪贴板是否包含任意受支持的图片格式（`"PNG"` / `CF_DIBV5` / `CF_DIB` / `CF_BITMAP`）。
-pub fn has_image() -> bool {
-    has_png_format()
-        || unsafe {
-            IsClipboardFormatAvailable(CF_DIBV5_ID).is_ok()
-                || IsClipboardFormatAvailable(CF_DIB_ID).is_ok()
-                || IsClipboardFormatAvailable(CF_BITMAP_ID).is_ok()
-        }
-}
-
-/// 剪贴板是否包含富文本或电子表格格式（用于避免将 Excel / Word 复制文本表格误判为图片）。
-pub fn has_rich_text_or_table() -> bool {
-    static FMTS: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
-    let fmts = FMTS.get_or_init(|| unsafe {
-        [
-            RegisterClipboardFormatW(w!("Rich Text Format")),
-            RegisterClipboardFormatW(w!("Csv")),
-            RegisterClipboardFormatW(w!("Biff12")),
-            RegisterClipboardFormatW(w!("Biff8")),
-        ]
-    });
-    fmts.iter().any(|&f| f != 0 && unsafe { IsClipboardFormatAvailable(f).is_ok() })
-}
-
-/// 判断剪贴板是否含非空纯文本（便宜检测，不打开剪贴板）。
 pub fn has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() }
 }
 
-struct ComGuard(bool);
-
-impl ComGuard {
-    unsafe fn enter() -> Self {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        ComGuard(hr == S_OK || hr == S_FALSE)
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-unsafe fn copy_hglobal(h: HANDLE, max_bytes: usize) -> Option<Vec<u8>> {
-    let g = HGLOBAL(h.0);
-    let sz = GlobalSize(g);
-    if sz == 0 || sz > max_bytes {
-        return None;
-    }
-    let p = GlobalLock(g) as *const u8;
-    if p.is_null() {
-        return None;
-    }
-    let out = std::slice::from_raw_parts(p, sz).to_vec();
-    let _ = GlobalUnlock(g);
-    Some(out)
-}
-
-unsafe fn alloc_and_set(fmt: u32, bytes: &[u8]) -> bool {
-    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
-        return false;
-    };
-    let p = GlobalLock(g) as *mut u8;
-    let mut ok = false;
-    if !p.is_null() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        let _ = GlobalUnlock(g);
-        ok = SetClipboardData(fmt, HANDLE(g.0)).is_ok();
-    }
-    if !ok {
-        let _ = GlobalFree(g);
-    }
-    ok
-}
-
-/// 将剪贴板里的 DIB 数据封装为完整内存 BMP，便于交由 WIC BMP 解码器无损读取。
-fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
-    if bi_size < 40 || bi_size as usize > dib.len() {
-        return None;
-    }
-    let bi_bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
-    let bi_compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
-    let bi_clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
-    let palette_bytes: u64 = if bi_clr_used > 0 {
-        (bi_clr_used as u64) * 4
-    } else if bi_bit_count <= 8 {
-        (1u64 << bi_bit_count) * 4
-    } else {
-        0
-    };
-    // BITMAPINFOHEADER (40B) + BI_BITFIELDS (3) 紧跟 12 字节 RGB 掩码
-    let mask_bytes: u64 = if bi_size == 40 && bi_compression == 3 { 12 } else { 0 };
-    let off_bits = 14u64.checked_add(bi_size as u64)?.checked_add(mask_bytes)?.checked_add(palette_bytes)?;
-    let total_size = 14u64.checked_add(dib.len() as u64)?;
-    if off_bits >= total_size || total_size > u32::MAX as u64 {
-        return None;
-    }
-    let mut bmp = Vec::with_capacity(total_size as usize);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&(total_size as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&(off_bits as u32).to_le_bytes());
-    bmp.extend_from_slice(dib);
-    Some(bmp)
-}
-
-unsafe fn encode_wic_source_to_png(f: &IWICImagingFactory, src: &IWICBitmapSource) -> Option<Vec<u8>> {
-    let out_stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
-    let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
-    enc.Initialize(&out_stream, WICBitmapEncoderNoCache).ok()?;
-    let mut frame_enc: Option<IWICBitmapFrameEncode> = None;
-    enc.CreateNewFrame(&mut frame_enc, std::ptr::null_mut()).ok()?;
-    let frame_enc = frame_enc?;
-    frame_enc.Initialize(None).ok()?;
-    frame_enc.WriteSource(src, std::ptr::null()).ok()?;
-    frame_enc.Commit().ok()?;
-    enc.Commit().ok()?;
-    let g = GetHGlobalFromStream(&out_stream).ok()?;
-    let sz = GlobalSize(g);
-    if sz == 0 || sz > CLIP_IMAGE_MAX {
-        return None;
-    }
-    let p = GlobalLock(g) as *const u8;
-    if p.is_null() {
-        return None;
-    }
-    let png = std::slice::from_raw_parts(p, sz).to_vec();
-    let _ = GlobalUnlock(g);
-    is_png(&png).then_some(png)
-}
-
-unsafe fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
-    let bmp = wrap_dib_as_bmp(dib)?;
-    let _com = ComGuard::enter();
-    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let stream = f.CreateStream().ok()?;
-    stream.InitializeFromMemory(&bmp).ok()?;
-    let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-    let frame = dec.GetFrame(0).ok()?;
-    let src: IWICBitmapSource = frame.cast().ok()?;
-    encode_wic_source_to_png(&f, &src)
-}
-
-unsafe fn hbitmap_to_png(hbmp: HBITMAP) -> Option<Vec<u8>> {
-    let _com = ComGuard::enter();
-    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let bmp = f.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapIgnoreAlpha).ok()?;
-    let src: IWICBitmapSource = bmp.cast().ok()?;
-    encode_wic_source_to_png(&f, &src)
-}
-
-/// 将 PNG 解码为兼容传统 Win32 软件的 bottom-up 32bpp `CF_DIB` 字节块。
-unsafe fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    let _com = ComGuard::enter();
-    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let stream = f.CreateStream().ok()?;
-    stream.InitializeFromMemory(png).ok()?;
-    let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-    let frame = dec.GetFrame(0).ok()?;
-    let (mut w, mut h) = (0u32, 0u32);
-    frame.GetSize(&mut w, &mut h).ok()?;
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let pixel_bytes = (w as u64).checked_mul(h as u64)?.checked_mul(4)?;
-    if pixel_bytes > MAX_DECODED_BYTES {
-        return None;
-    }
-    let src: IWICBitmapSource = frame.cast().ok()?;
-    let conv = f.CreateFormatConverter().ok()?;
-    conv.Initialize(
-        &src,
-        &GUID_WICPixelFormat32bppBGRA,
-        WICBitmapDitherTypeNone,
-        None,
-        0.0,
-        WICBitmapPaletteTypeCustom,
-    )
-    .ok()?;
-    let stride = (w as usize) * 4;
-    let mut top_down = vec![0u8; pixel_bytes as usize];
-    conv.CopyPixels(std::ptr::null(), stride as u32, &mut top_down).ok()?;
-
-    let hdr = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: h as i32, // 正值 = bottom-up，兼容所有 Win32 程序
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: pixel_bytes as u32,
-        ..Default::default()
-    };
-    let hdr_bytes = std::slice::from_raw_parts(&hdr as *const BITMAPINFOHEADER as *const u8, std::mem::size_of::<BITMAPINFOHEADER>());
-    let mut dib = Vec::with_capacity(hdr_bytes.len() + top_down.len());
-    dib.extend_from_slice(hdr_bytes);
-    for row in (0..h as usize).rev() {
-        let start = row * stride;
-        dib.extend_from_slice(&top_down[start..start + stride]);
-    }
-    Some(dib)
-}
-
-/// 读取剪贴板图片并返回 PNG 字节（优先直取 `"PNG"` 格式，其次转码 `CF_DIBV5` / `CF_DIB` / `CF_BITMAP`）。
-pub fn get_image_png(hwnd: HWND) -> Option<Vec<u8>> {
-    if !has_image() {
-        return None;
-    }
+/// Put there by a program through OLE (Explorer does).
+pub fn has_ole_data() -> bool {
     unsafe {
-        if !open(hwnd) {
-            return None;
-        }
-        let png_fmt = png_format_id();
-        let mut direct_png = None;
-        let mut raw_dib = None;
-        let mut bitmap_png = None;
-
-        if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
-            if let Ok(h) = GetClipboardData(png_fmt) {
-                if let Some(bytes) = copy_hglobal(h, CLIP_IMAGE_MAX) {
-                    if is_png(&bytes) {
-                        direct_png = Some(bytes);
-                    }
-                }
-            }
-        }
-        if direct_png.is_none() {
-            for fmt in [CF_DIBV5_ID, CF_DIB_ID] {
-                if IsClipboardFormatAvailable(fmt).is_ok() {
-                    if let Ok(h) = GetClipboardData(fmt) {
-                        if let Some(bytes) = copy_hglobal(h, MAX_DECODED_BYTES as usize) {
-                            raw_dib = Some(bytes);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if direct_png.is_none() && raw_dib.is_none() && IsClipboardFormatAvailable(CF_BITMAP_ID).is_ok() {
-            if let Ok(h) = GetClipboardData(CF_BITMAP_ID) {
-                // HBITMAP 句柄仅在 CloseClipboard 之前有效，需在关闭前完成编码。
-                bitmap_png = hbitmap_to_png(HBITMAP(h.0));
-            }
-        }
-        let _ = CloseClipboard();
-
-        if let Some(png) = direct_png {
-            return Some(png);
-        }
-        if let Some(dib) = raw_dib {
-            return dib_to_png(&dib);
-        }
-        bitmap_png
-    }
-}
-
-/// 将 PNG 图片同时以 `"PNG"` 与 `CF_DIB` 写入系统剪贴板，返回写入后的序列号用于防回环。
-pub fn set_image_png(hwnd: HWND, png: &[u8]) -> Option<u32> {
-    if png.is_empty() || png.len() > CLIP_IMAGE_MAX || !is_png(png) {
-        return None;
-    }
-    unsafe {
-        // 先在锁外解码出 CF_DIB，缩短剪贴板锁定时间。
-        let dib = png_to_dib(png);
-        if !open(hwnd) {
-            return None;
-        }
-        let _ = EmptyClipboard();
-        let mut ok = false;
-        let png_fmt = png_format_id();
-        if png_fmt != 0 {
-            ok |= alloc_and_set(png_fmt, png);
-        }
-        if let Some(ref dib_bytes) = dib {
-            ok |= alloc_and_set(CF_DIB_ID, dib_bytes);
-        }
-        let _ = CloseClipboard();
-        ok.then(|| GetClipboardSequenceNumber())
+        let f = RegisterClipboardFormatW(windows::core::w!("DataObject"));
+        f != 0 && IsClipboardFormatAvailable(f).is_ok()
     }
 }
 
@@ -460,4 +158,250 @@ pub fn listen(hwnd: HWND, on: bool) {
     unsafe {
         let _ = if on { AddClipboardFormatListener(hwnd) } else { RemoveClipboardFormatListener(hwnd) };
     }
+}
+
+// ---- pictures (a screenshot, "Copy image") -------------------------------------------------
+
+const CF_DIB: u32 = 8;
+
+fn png_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) }
+}
+
+/// A picture is on the clipboard, without text: cells copied from Excel or Word come with a
+/// picture of themselves, and their text is what should be pasted. Cheap (does not open it).
+pub fn has_image() -> bool {
+    unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err()
+            && (IsClipboardFormatAvailable(png_format()).is_ok() || IsClipboardFormatAvailable(CF_DIB).is_ok())
+    }
+}
+
+/// The copied picture as PNG: the copying app's own PNG, or its bitmap encoded. Ok(None) when
+/// there is none (see has_image); Err when it is bigger than `max` (as PNG) or can't be read.
+pub fn get_image(hwnd: HWND, max: usize) -> Result<Option<Vec<u8>>, String> {
+    if !has_image() {
+        return Ok(None);
+    }
+    let png = png_format();
+    let raw = unsafe {
+        if !open(hwnd) {
+            return Err("the clipboard is held by another program".into());
+        }
+        let raw = if IsClipboardFormatAvailable(png).is_ok() {
+            global_bytes(png, max).filter(|b| b.starts_with(b"\x89PNG")).map(|b| (true, b))
+        } else {
+            None
+        };
+        // A bitmap is about 4 bytes a pixel, its PNG a good deal less.
+        let raw = raw.or_else(|| global_bytes(CF_DIB, max.saturating_mul(4)).map(|b| (false, b)));
+        let _ = CloseClipboard();
+        raw
+    };
+    match raw {
+        Some((true, mut b)) => {
+            // The block can be bigger than what was put in it: end at the PNG's IEND chunk.
+            if let Some(i) = b.windows(4).rposition(|w| w == b"IEND") {
+                b.truncate((i + 8).min(b.len()));
+            }
+            Ok(Some(b))
+        }
+        Some((false, dib)) => match dib_to_png(&dib) {
+            Ok(b) if b.len() <= max => Ok(Some(b)),
+            Ok(b) => Err(format!("too big ({} bytes as PNG)", b.len())),
+            Err(e) => Err(format!("{e:#}")),
+        },
+        None => Err("too big, or no data".into()),
+    }
+}
+
+/// Puts a picture (PNG) on the clipboard: as PNG (keeps transparency, what Office and browsers
+/// read) and as a bitmap (CF_DIB, what everything else reads). Returns the sequence number after
+/// our write.
+pub fn set_image(hwnd: HWND, png: &[u8]) -> Result<u32, String> {
+    let (w, h, px) = unsafe { wic::decode_bgra(png) }.map_err(|e| format!("can't decode the picture: {e:#}"))?;
+    let row = w as usize * 4;
+    unsafe {
+        if !open(hwnd) {
+            return Err("the clipboard is held by another program".into());
+        }
+        let _ = EmptyClipboard();
+        let mut ok = put(png_format(), png.len(), |b| b.copy_from_slice(png));
+        ok |= put(CF_DIB, 40 + px.len(), |b| {
+            // BITMAPINFOHEADER, bottom-up 32-bit BI_RGB.
+            b[..40].fill(0);
+            b[0..4].copy_from_slice(&40u32.to_le_bytes());
+            b[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+            b[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+            b[12..14].copy_from_slice(&1u16.to_le_bytes());
+            b[14..16].copy_from_slice(&32u16.to_le_bytes());
+            b[20..24].copy_from_slice(&(px.len() as u32).to_le_bytes());
+            for (y, src) in px.chunks_exact(row).enumerate() {
+                let at = 40 + (h as usize - 1 - y) * row;
+                b[at..at + row].copy_from_slice(src);
+            }
+        });
+        let _ = CloseClipboard();
+        if ok {
+            Ok(GetClipboardSequenceNumber())
+        } else {
+            Err("can't put the picture on the clipboard".into())
+        }
+    }
+}
+
+/// The clipboard must be open.
+unsafe fn global_bytes(format: u32, max: usize) -> Option<Vec<u8>> {
+    let h = GetClipboardData(format).ok()?;
+    let g = HGLOBAL(h.0);
+    let n = GlobalSize(g);
+    if n == 0 || n > max {
+        return None;
+    }
+    let p = GlobalLock(g) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let v = std::slice::from_raw_parts(p, n).to_vec();
+    let _ = GlobalUnlock(g);
+    Some(v)
+}
+
+/// The clipboard must be open (and emptied by us): on success it owns the memory.
+unsafe fn put(format: u32, len: usize, fill: impl FnOnce(&mut [u8])) -> bool {
+    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, len) else { return false };
+    let p = GlobalLock(g) as *mut u8;
+    let mut ok = false;
+    if !p.is_null() {
+        fill(std::slice::from_raw_parts_mut(p, len));
+        let _ = GlobalUnlock(g);
+        ok = SetClipboardData(format, HANDLE(g.0)).is_ok();
+    }
+    if !ok {
+        let _ = GlobalFree(g);
+    }
+    ok
+}
+
+/// A packed DIB (CF_DIB) as PNG: made a .bmp file in memory for WIC to read.
+fn dib_to_png(dib: &[u8]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(dib.len() >= 40, "bitmap too short");
+    let le32 = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
+    let head = le32(0);
+    let bits = u16::from_le_bytes([dib[14], dib[15]]) as u32;
+    let compression = le32(16);
+    let used = le32(32);
+    // BI_BITFIELDS / BI_ALPHABITFIELDS masks follow a BITMAPINFOHEADER; later headers hold them.
+    let masks = match (head, compression) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        _ => 0,
+    };
+    let colors = if used != 0 { used } else if bits <= 8 { 1 << bits } else { 0 };
+    let off = 14 + head + masks + colors * 4;
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&off.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    unsafe { wic::encode_png(&bmp) }
+}
+
+mod wic {
+    use anyhow::{anyhow, Result};
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::*;
+
+    /// Pictures with more pixels than this are not put on the clipboard.
+    const MAX_PIXELS: u64 = 120_000_000;
+
+    unsafe fn factory() -> Result<IWICImagingFactory> {
+        // Any apartment will do (WIC is free-threaded); a thread that has one keeps it.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        Ok(CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?)
+    }
+
+    unsafe fn first_frame(f: &IWICImagingFactory, bytes: &[u8]) -> Result<(IWICBitmapFrameDecode, u32, u32)> {
+        let stream = f.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = dec.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
+            return Err(anyhow!("picture size {w}x{h}"));
+        }
+        Ok((frame, w, h))
+    }
+
+    /// Any picture Windows reads -> (width, height, top-down BGRA rows).
+    pub unsafe fn decode_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        let f = factory()?;
+        let (frame, w, h) = first_frame(&f, bytes)?;
+        let conv = f.CreateFormatConverter()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+        Ok((w, h, px))
+    }
+
+    /// Any picture Windows reads -> PNG.
+    pub unsafe fn encode_png(bytes: &[u8]) -> Result<Vec<u8>> {
+        let f = factory()?;
+        let (frame, w, h) = first_frame(&f, bytes)?;
+        let out = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+        let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&out, WICBitmapEncoderNoCache)?;
+        let mut fe = None;
+        let mut props = None;
+        enc.CreateNewFrame(&mut fe, &mut props)?;
+        let fe = fe.ok_or_else(|| anyhow!("no PNG frame"))?;
+        fe.Initialize(props.as_ref())?;
+        fe.SetSize(w, h)?;
+        let mut format = GUID_WICPixelFormat32bppBGRA;
+        fe.SetPixelFormat(&mut format)?;
+        fe.WriteSource(&frame, std::ptr::null())?;
+        fe.Commit()?;
+        enc.Commit()?;
+        let mut end = 0u64;
+        out.Seek(0, STREAM_SEEK_END, Some(&mut end))?;
+        out.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut buf = vec![0u8; end as usize];
+        let mut read = 0u32;
+        out.Read(buf.as_mut_ptr() as *mut _, end as u32, Some(&mut read)).ok()?;
+        buf.truncate(read as usize);
+        Ok(buf)
+    }
+}
+
+/// `uulan --clipboard-image-test`: reads the picture on the clipboard as PNG, puts it back the
+/// way a picture from the other side is put, and reads that again (a check on a real PC).
+pub fn image_self_test() -> anyhow::Result<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+    let hwnd = unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, None, None)?
+    };
+    let r = (|| {
+        let first = get_image(hwnd, 64 << 20).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no picture on the clipboard"))?;
+        let (w, h, _) = unsafe { wic::decode_bgra(&first)? };
+        let seq = set_image(hwnd, &first).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(seq == sequence(), "sequence moved after our write");
+        let again = get_image(hwnd, 64 << 20).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("picture gone after set_image"))?;
+        anyhow::ensure!(again == first, "PNG read back differs ({} vs {} bytes)", again.len(), first.len());
+        let dib = unsafe {
+            anyhow::ensure!(open(hwnd), "can't open the clipboard");
+            let d = global_bytes(CF_DIB, 1 << 30);
+            let _ = CloseClipboard();
+            d.ok_or_else(|| anyhow::anyhow!("no CF_DIB after set_image"))?
+        };
+        let (dw, dh, _) = unsafe { wic::decode_bgra(&dib_to_png(&dib)?)? };
+        Ok(format!("ok: {w}x{h}, PNG {} bytes; CF_DIB {} bytes, {dw}x{dh}", first.len(), dib.len()))
+    })();
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    r
 }

@@ -9,6 +9,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod host_backend;
@@ -24,6 +26,8 @@ mod win;
 use uulan_core::{config, discovery, headless, net, proto, session};
 #[cfg(windows)]
 use uulan_core::files;
+#[cfg(windows)]
+use uulan_core::clip_watch;
 
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
@@ -43,7 +47,7 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc
+  --codec auto|h264|hevc|hevc-regions
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -66,6 +70,8 @@ usage: uulan                      open the main window
                       (Windows, as administrator) the system service that lets the viewer
                       see and use the lock screen, the sign-in screen and UAC prompts
                       (--quiet: errors only on stderr, no message box; the setup program)
+       uulan --set-autostart on|off
+                      (Windows, as administrator) start in the tray when anyone signs in
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
@@ -143,6 +149,12 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
+                    // HEVC region updates (a Windows viewer of a Mac host).
+                    "hevc-regions" => {
+                        s.hevc_regions = true;
+                        s.chroma_444 = false;
+                        CodecPref::Hevc
+                    }
                     c => bail!("unknown codec {c}"),
                 }
             }
@@ -238,6 +250,11 @@ fn main() {
         let seconds = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(5);
         std::process::exit(mac::selftest(seconds));
     }
+    // Prints to a pipe (the system host asked).
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == host::CLIP_FILES_ARG) {
+        return host::print_clipboard_files(&args[1..]);
+    }
     #[cfg(windows)]
     if !args.is_empty() {
         win::attach_console();
@@ -263,6 +280,17 @@ fn main() {
                 std::process::exit(1);
             }
             fail(&format!("{e:#}"));
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--clipboard-image-test") {
+        match win::clipboard::image_self_test() {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                println!("error: {e:#}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -410,6 +438,7 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
             setup::log_line(false, &format!("uulan 系统服务已安装并启动：{}", service::installed_exe().display()));
         }),
         "--uninstall-service" => service::uninstall().map(|()| setup::log_line(false, "uulan 系统服务已卸载")),
+        "--set-autostart" => autostart::set_machine(args.get(1).is_some_and(|a| a == "on")),
         "--service" => service::run_service(),
         "--system-host" => service::run_system_host(),
         _ => return None,
@@ -467,13 +496,16 @@ fn run_cli(cli: Cli) -> Result<()> {
     cli.req.resolve_native();
     if cli.headless {
         let r = &cli.req;
-        let client = net::connect(&r.addr, r.port, &r.params(false))?;
+        let mut p = r.params(false);
+        // Takes region packets to count (and dump) them; nothing is shown.
+        p.regions = r.settings.hevc_regions && p.hevc;
+        let client = net::connect(&r.addr, r.port, &p)?;
         client.signal_video_ready();
         let i = &client.info;
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            if i.hevc { "HEVC" } else { "H.264" },
+            if i.regions { "HEVC regions" } else if i.hevc { "HEVC" } else { "H.264" },
             i.width,
             i.height,
             i.fps,

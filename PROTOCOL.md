@@ -17,8 +17,8 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) HEVC 局部更新，bit4 (`CAP_TIERS`) 七档图集；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 局部更新），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、没开 4:4:4、被控端有 `CAP_HEVC_REGIONS` 时同意区域更新） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上） |
@@ -26,16 +26,17 @@ u8  type
 | 0x07 CursorShape | H→C | u32 id, u16 hot_x, u16 hot_y, u16 w, u16 h, w*h*4 字节 BGRA（非预乘） |
 | 0x08 CursorSet | H→C | u32 id（之前发过的形状） |
 | 0x09 ReleaseAll | C→H | 空（失焦时释放所有按键） |
-| 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本，1=本端复制了文件；H→C 需协商 `F_FILE_CLIP`，C→H 需协商 `F_FILE_CLIP_BIDIR`，2=本端复制了图片 PNG 分片；双向协商 `F_CLIPBOARD` 即生效，旧端自动忽略), 内容字节（文本换行用 `\n`；format 1 见「复制粘贴文件」；format 2 为 `u32 image_id, u32 total_len, u32 offset, bytes chunk`，每片 ≤ 64 KiB，单图上限 32 MiB） |
+| 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本，1=本端复制了文件；H→C 需协商 `F_FILE_CLIP`，C→H 需协商 `F_FILE_CLIP_BIDIR`), 内容字节（文本换行用 `\n`；format 1 见「复制粘贴文件」） |
 | 0x0B Bye | H→C | u8 reason（1=被另一台控制端顶替，2=在 Mac 上断开）；随后关闭连接。客户端据此决定是否自动重连 |
 | 0x0C StreamTargets | H→C | 12 字节小端（协商 `F_TELEMETRY` 时发送）：`u8 schema(=1), u8 reason(0=init,1=encode,2=decode,3=network,4=probe,5=rollback), u16 fps, u32 kbps, u32 revision` |
-| 0x20 Privacy | 双向 | C→H：u8 模式：0=关闭，1=隐私屏（黑屏遮盖），2=熄屏。H→C：每次变化后回 u8 状态：0 关，1 隐私屏开着，2 被控端不支持，3 熄屏开着，4 被控端本地的人按快捷键关掉了（Windows Ctrl+Alt+P，Mac ⌃⌥P）。隐私屏 = 被控端每块屏幕盖上黑色窗口（或控制端通过 `0x25 PrivacyImage` 发来的图片；本地的人看不到操作），这些窗口不进采集画面（Windows：`WDA_EXCLUDEFROMCAPTURE`，需 Windows 10 2004+；Mac：ScreenCaptureKit 的 `excludingWindows`），本地鼠标指针也藏起来。熄屏 = 在隐私屏之上再让显示器不出画面：Windows 开一块控制端屏幕大小的虚拟显示器、关掉实体显示器的输出（`SetDisplayConfig`），会话改推虚拟显示器（中途发 StreamSize），关闭时恢复原来的显示布局；Mac 把显示器的 gamma 调成全黑。做不到熄屏的被控端（没装系统服务 / 虚拟显示器驱动）退回隐私屏，回 1。会话结束时被控端自动关闭；控制端原地重连后按原来的模式重新打开。旧被控端只认 1，把 2 当成关闭、回 0，控制端据此改发 1；更旧的被控端不认识这条消息，不会回复 |
+| 0x20 Privacy | 双向 | C→H：u8 模式：0=关闭，1=隐私屏（黑屏遮盖），2=熄屏；模式 2 可带尾部 u16 宽, u16 高, u16 缩放百分比（「超级屏」：Windows 被控端的虚拟显示器用这个大小，不带就用控制端屏幕的大小；已经熄屏时换一个大小会先恢复再重开。旧被控端和 Mac 忽略尾部；本来就没接显示器、已经在推虚拟显示器的电脑保持原来的大小）。H→C：每次变化后回 u8 状态：0 关，1 隐私屏开着，2 被控端不支持，3 熄屏开着，4 被控端本地的人按快捷键关掉了（Windows Ctrl+Alt+P，Mac ⌃⌥P）。隐私屏 = 被控端每块屏幕盖上黑色窗口（或控制端通过 `0x25 PrivacyImage` 发来的图片；本地的人看不到操作），这些窗口不进采集画面（Windows：`WDA_EXCLUDEFROMCAPTURE`，需 Windows 10 2004+；Mac：ScreenCaptureKit 的 `excludingWindows`），本地鼠标指针也藏起来。熄屏 = 在隐私屏之上再让显示器不出画面：Windows 开一块控制端屏幕大小的虚拟显示器、关掉实体显示器的输出（`SetDisplayConfig`），会话改推虚拟显示器（中途发 StreamSize），关闭时恢复原来的显示布局；Mac 把显示器的 gamma 调成全黑。做不到熄屏的被控端（没装系统服务 / 虚拟显示器驱动）退回隐私屏，回 1。会话结束时被控端自动关闭；控制端原地重连后按原来的模式重新打开。旧被控端只认 1，把 2 当成关闭、回 0，控制端据此改发 1；更旧的被控端不认识这条消息，不会回复 |
 | 0x21 FilePull | C→H | 空：请被控端把它剪贴板里复制的文件（Windows 资源管理器 Ctrl+C / 访达 ⌘C）通过文件连接发过来；没有文件时被控端在文件连接上回 FILE_NOTICE |
 | 0x22 SecureDesktop | H→C | u8 1=被控端进入了锁屏 / 登录界面 / UAC 授权窗口（安全桌面），而它不是系统服务、采集不到，控制端提示「在对方电脑上安装 uulan 系统服务」；0=回到了普通桌面。系统服务模式的被控端会跟着切到安全桌面，不发这条。旧控制端忽略 |
 | 0x23 InputBlocked | H→C | u8 1 + UTF-8 程序名：被控端前台窗口以管理员身份运行，而被控端没有（不是系统服务、也没以管理员身份运行），Windows 把注入的鼠标键盘全部丢掉；控制端提示「在对方电脑上安装 uulan 系统服务（或以管理员身份运行 uulan）」。控制端还在操作时每 15 秒重发一次；u8 0=又能操作了。旧控制端忽略 |
 | 0x24 HostError | H→C | u8 flags（bit0=重连可能有用）+ UTF-8 原因：被控端因为自己这边出了问题（抓屏 / 编码中途失败、Mac 上停止了屏幕共享、很久收不到控制端数据）要结束会话，关闭连接前先发这条；控制端显示原因，bit0 为 1 时先自动重连一次。旧控制端忽略，只看到连接关闭 |
 | 0x25 PrivacyImage | C→H | 控制端下发给被控端的隐私屏图片（分片发送，每片最多 256 KiB）：`u32 total_len, u32 offset, bytes chunk`。`total_len=0` 表示清除图片、恢复黑屏；支持 PNG / JPEG / BMP / GIF / TIFF（最大 64 MiB）。被控端仅保存在当前会话内存中，隐私屏已开启时立即热更新画面；旧版被控端忽略 |
 | 0x26 Chroma | H→C | `u8 mode`（0=4:2:0，1=4:4:4）：被控端在会话中途因转换或编码器回退改变色彩采样时通知控制端同步刷新状态并提示用户；旧控制端忽略 |
+| 0x27 SmallPackets | C→H | u8 1=从下一帧起视频改用小包（每片 1176 字节，UDP 载荷不超过 1200 字节，能过 MTU 1280 的线路，帧头 flags bit1 标明），0=恢复 1376 字节。已经发出的帧保持原来的分片，补发照旧。旧被控端忽略 |
 
 Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠标指针画进画面、不再发 CursorShape，控制端隐藏自己的指针；没授予的旧版被控端照常发 CursorShape，控制端照常画），bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 
@@ -68,7 +69,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x4F FILE_FETCH | C→H | u32 req, u16 n, n × str16 完整路径（FILE_DIR_LIST 里的）：把这些文件/文件夹作为一批（用途 0 + req）发到控制端的下载文件夹；做不到回 FILE_REQ_FAILED |
 
 - 两个方向各自独立，可以同时传；同一方向一次一批，后来的批次在发送方排队。
-- 接收方把每个顶层项目放进「下载」文件夹，重名时改成 `名字 (1).扩展名`；文件先写成 `名字.uulanpart`，FILE_END 后改名。
+- 接收方把每个顶层项目放进「下载」文件夹（设置里选了「收到的文件 › 保存位置」就放那里；用不了时退回「下载」。Windows 系统服务先以登录用户的身份试写，那个用户写不了的文件夹不用），重名时改成 `名字 (1).扩展名`；文件先写成 `名字.uulanpart`，FILE_END 后改名。
 - 接收方核对大小：一个文件收到的字节数必须等于 FILE_BEGIN 里的大小，否则这一批出错（FILE_CANCEL reason 0）。发送方只发 FILE_BEGIN 里说的那么多字节：发送途中变大的文件截到那里，变小的让这一批出错。
 - 接收方在 FILE_BATCH 时检查剩余空间，放不下就立刻 FILE_CANCEL（reason 0，原因如「磁盘空间不足：需要 3.2 GB，只剩 1.1 GB」）。
 - 取消：发送方的人取消时，发送方停在下一个数据块之前，发 FILE_BATCH_END status 2，排在后面的批次也不再发；接收方的人取消时发 FILE_CANCEL reason 1，此后收到的这一批数据都丢掉，直到 FILE_BATCH_END。
@@ -114,7 +115,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 | type | 方向 | 头之后的内容 |
 |---|---|---|
-| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧 |
+| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit2=HEVC 局部更新包（载荷见下文「HEVC 局部更新」，HelloAck 同意了才会出现，和 bit0 不同时出现） |
 | 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
 | 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
@@ -186,6 +187,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 2. 队头帧**停止进展**（最后一个分片到达后，普通 P 帧 `clamp(3×RTT + 15ms, 20ms, 35ms)`；关键帧或 `>80` 分片大帧 `clamp(4×RTT + 30ms, 40ms, 60ms)`）或从第一个分片起超过 400 ms 仍未补齐：丢掉它，丢掉后续非关键帧，通过 TCP 请求关键帧（若有更新的完整关键帧已到达则立即跳转）。还在按节奏到达的大帧不会被丢。
 3. 被控端发送节奏（默认 750 Mbit/s，100–900 自适应）：每秒根据 schema 2 的大帧/小帧丢包率调整，大帧丢包 >2% 且明显高于小帧时降 30%，3 秒无丢包且距上次降速 15 秒后升 15%。节奏降到 100 Mbit/s 仍丢包、或丢包是随机的，才允许码率控制器以网络原因降码率。
 4. 局域网 RTT 约 1ms，NACK 一般 2~5ms 内就补齐，所以不做 FEC。
+5. 线路 MTU 偏小（VPN、隧道）时，满载的 1400 字节包可能全被悄悄丢掉，小包却都能到：连接正常、画面一直黑。控制端发现满载分片持续缺失 0.8 秒、期间一个都没到、心跳却收到了 15 个以上，就发 `0x27 SmallPackets` 请被控端改用小包，并在本次运行期间记住这台电脑，重连时一开始就要小包。3 秒后仍收不到小包说明被控端版本较旧，提示用户更新对方。调试：控制端环境变量 `UULAN_MTU=1280` 模拟这样的线路，`UULAN_SMALL_PACKETS=1` 一开始就要小包。
 
 ## 编码模式（被控端）
 
@@ -193,3 +195,17 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 - HEVC 或更大的分辨率：普通实时会话，每编一帧立刻 `CompleteFrames` 冲出（否则会缓冲约 46 ms）。
   4K 下硬件 H.264 编码比 HEVC 慢得多，所以客户端"自动"编码在 4K 时选 HEVC。
 - 4:4:4 模式（协商 `F_CHROMA_444`）：在双方硬件支持的前提下使用 8-bit 4:4:4 编码（Mac 为 `HEVC_Main444_AutoLevel`，Windows NVENC 为 `AYUV` HEVC/H.264 4:4:4）；客户端「自动」编码在开启 4:4:4 时也会优先选 HEVC，任一方不支持时自动回退 4:2:0。
+
+## HEVC 局部更新（UHR2）
+
+双方在 Hello / HelloAck 的 stream 里协商好以后，被控端每次采集只发变化的部分。控制端维护一块画布：不带 bit2 的视频帧是整幅画面，解码后替换画布；带 bit2 的帧是区域包，按下面的格式改画布。
+
+区域包：18 字节头 `"UHR2" | u32 base（基于哪一帧：控制端画布必须正停在这一帧，否则丢弃并请求关键帧；帧号 = base + 1）| u16 w | u16 h（画面大小，必须和当前流一致）| u16 n_moves | u16 n_copies | u8 route | u8 flags`，然后 (n_moves + n_copies) × 12 字节的矩形 `u16 src_x, u16 src_y, u16 x, u16 y, u16 w, u16 h`，最后是载荷。
+
+- 先做移动（前 n_moves 个）：从应用这个包之前的画布复制，用于窗口拖动、滚动，不编码。
+- 再做复制（后 n_copies 个），来源看 route：2 只有移动，没有载荷；3 图集，载荷是一个 HEVC Annex B 访问单元，来源是解出来的图集画面；4 整幅遮罩，载荷是整幅大小的 HEVC 访问单元（和整幅画面同一路流），只贴列出的块（来源坐标等于目标坐标）；5 内联，载荷是 LZ4 块压缩的一行原始 NV12 像素（整包不超过 4 KB），用于光标闪烁、打字这类很小的变化。
+- flags：bit0 图集这一帧是 IDR（不影响画布），bit1..3 图集档位 1..7，对应 256×192、512×384、768×512、1024×768、1536×1024、2048×1536、2560×2048。每个档位是一路独立的 HEVC 流，控制端最多留 3 路解码器（最近最少用的先关），被控端同样最多开 3 路，新开的一路从 IDR 开始；一个整幅 IDR 之后各路图集都从 IDR 重新开始。
+- 矩形坐标按 8 像素对齐（贴边的除外），目标区域互不重叠；格式不对、帧号接不上、解码失败时控制端丢弃并请求关键帧。
+- 被控端（Mac）：图集按固定 QP 编码（这些块只发一次，以后不再补画质），从 24 起，输出超过流码率时调高；图集只参考上一帧（DPB 2）。
+- 被控端（Mac）不保证一直发区域包：它按实测码率比较区域包和整幅画面，哪个省用哪个（开头先发整幅画面），所以局部更新的带宽不会超过普通 HEVC。控制端不用管，整幅画面本来就是替换画布。
+
