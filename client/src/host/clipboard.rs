@@ -5,7 +5,10 @@
 //! or staged `CF_HDROP` for older viewers).
 
 use crate::files::ClipFiles;
-use crate::win::clipboard::{clear, get_text, has_files, sequence, set_files, set_text};
+use crate::win::clipboard::{
+    clear, get_image_png, get_text, has_files, has_image, has_png_format, has_rich_text_or_table, has_text, sequence,
+    set_files, set_image_png, set_text,
+};
 use crate::win::clipfiles::{is_our_seq, is_writing, ClipLink, OleClip};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -19,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_SET_TEXT: u32 = WM_APP + 1;
 const WM_SET_FILES: u32 = WM_APP + 2;
+const WM_SET_IMAGE: u32 = WM_APP + 3;
 const TIMER_CLIP_RETRY: usize = 1;
 /// Larger texts are not synced (a TCP message is capped at 1 MiB).
 const MAX_BYTES: usize = 900 * 1024;
@@ -29,6 +33,7 @@ pub struct Clipboard {
     hwnd: AtomicIsize,
     write_gen: AtomicU64,
     pending: Mutex<Option<(u64, String)>>,
+    pending_image: Mutex<Option<(u64, Vec<u8>)>>,
     pending_files: Mutex<Option<(u64, Vec<PathBuf>, Then)>>,
     ole: OleClip,
 }
@@ -36,6 +41,7 @@ pub struct Clipboard {
 /// What changed on this PC's clipboard.
 pub enum Copied {
     Text(String),
+    Image(Vec<u8>),
     Files(Vec<PathBuf>),
     ClearFiles,
 }
@@ -62,6 +68,7 @@ impl Clipboard {
     pub fn apply(&self, text: String) {
         let gen = self.write_gen.fetch_add(1, SeqCst) + 1;
         self.ole.invalidate();
+        *self.pending_image.lock().unwrap() = None;
         *self.pending_files.lock().unwrap() = None;
         *self.pending.lock().unwrap() = Some((gen, text));
         let h = self.hwnd.load(Relaxed);
@@ -72,10 +79,26 @@ impl Clipboard {
         }
     }
 
+    /// 控制端同步过来的 PNG 图片：写入本机剪贴板并防回环。
+    pub fn apply_image(&self, png: Vec<u8>) {
+        let gen = self.write_gen.fetch_add(1, SeqCst) + 1;
+        self.ole.invalidate();
+        *self.pending.lock().unwrap() = None;
+        *self.pending_files.lock().unwrap() = None;
+        *self.pending_image.lock().unwrap() = Some((gen, png));
+        let h = self.hwnd.load(Relaxed);
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut _), WM_SET_IMAGE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     /// Virtual files copied on the viewer: offered on this PC's clipboard via OLE IDataObject.
     pub fn offer_files(&self, clip: ClipFiles, link: ClipLink) {
         self.write_gen.fetch_add(1, SeqCst);
         *self.pending.lock().unwrap() = None;
+        *self.pending_image.lock().unwrap() = None;
         *self.pending_files.lock().unwrap() = None;
         self.ole.offer(clip, link);
     }
@@ -84,6 +107,7 @@ impl Clipboard {
     pub fn withdraw_files(&self) {
         self.write_gen.fetch_add(1, SeqCst);
         *self.pending.lock().unwrap() = None;
+        *self.pending_image.lock().unwrap() = None;
         *self.pending_files.lock().unwrap() = None;
         self.ole.withdraw();
     }
@@ -93,6 +117,7 @@ impl Clipboard {
         let gen = self.write_gen.fetch_add(1, SeqCst) + 1;
         self.ole.invalidate();
         *self.pending.lock().unwrap() = None;
+        *self.pending_image.lock().unwrap() = None;
         *self.pending_files.lock().unwrap() = Some((gen, paths, then));
         let h = self.hwnd.load(Relaxed);
         if h != 0 {
@@ -105,6 +130,7 @@ impl Clipboard {
     pub fn stop(&self) {
         self.write_gen.fetch_add(1, SeqCst);
         *self.pending.lock().unwrap() = None;
+        *self.pending_image.lock().unwrap() = None;
         *self.pending_files.lock().unwrap() = None;
         self.ole.shutdown();
         let h = self.hwnd.swap(0, Relaxed);
@@ -124,6 +150,7 @@ pub fn start(files: bool, send: impl Fn(Copied) + Send + 'static) -> Arc<Clipboa
         hwnd: AtomicIsize::new(0),
         write_gen: AtomicU64::new(0),
         pending: Mutex::new(None),
+        pending_image: Mutex::new(None),
         pending_files: Mutex::new(None),
         ole,
     });
@@ -168,6 +195,9 @@ pub fn start(files: bool, send: impl Fn(Copied) + Send + 'static) -> Arc<Clipboa
         if s2.pending.lock().unwrap().is_some() {
             let _ = PostMessageW(hwnd, WM_SET_TEXT, WPARAM(0), LPARAM(0));
         }
+        if s2.pending_image.lock().unwrap().is_some() {
+            let _ = PostMessageW(hwnd, WM_SET_IMAGE, WPARAM(0), LPARAM(0));
+        }
         if s2.pending_files.lock().unwrap().is_some() {
             let _ = PostMessageW(hwnd, WM_SET_FILES, WPARAM(0), LPARAM(0));
         }
@@ -194,10 +224,30 @@ unsafe fn handle_clipboard_update(hwnd: HWND) {
         }
         s.last_seen_seq = seq;
         s.own_files = false;
-        let files = if s.files && has_files() { crate::win::shell::clipboard_files() } else { Vec::new() };
+        let files = if s.files && has_files() && !has_png_format() {
+            crate::win::shell::clipboard_files()
+        } else {
+            Vec::new()
+        };
         if !files.is_empty() {
             s.announced_files = true;
             (s.send)(Copied::Files(files));
+        } else if has_image()
+            && (!has_text() || (has_png_format() && !has_rich_text_or_table()))
+            && {
+                if let Some(png) = get_image_png(hwnd) {
+                    if s.announced_files {
+                        s.announced_files = false;
+                        (s.send)(Copied::ClearFiles);
+                    }
+                    (s.send)(Copied::Image(png));
+                    true
+                } else {
+                    false
+                }
+            }
+        {
+            // 已发送图片
         } else if let Some(t) = get_text(hwnd).filter(|t| !t.is_empty() && t.len() <= MAX_BYTES) {
             s.announced_files = false;
             (s.send)(Copied::Text(t));
@@ -244,6 +294,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(then) = job {
                 then();
             }
+            LRESULT(0)
+        }
+        WM_SET_IMAGE => {
+            STATE.with(|st| {
+                if let Some(s) = st.borrow_mut().as_mut() {
+                    let item = s.shared.pending_image.lock().unwrap().take();
+                    if let Some((gen, png)) = item {
+                        if gen == s.shared.write_gen.load(SeqCst) {
+                            if let Some(seq) = set_image_png(hwnd, &png) {
+                                s.own_seq = seq;
+                                s.last_seen_seq = seq;
+                                s.own_files = false;
+                                s.announced_files = false;
+                            }
+                        }
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_SET_TEXT => {

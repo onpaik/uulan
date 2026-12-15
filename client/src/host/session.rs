@@ -120,6 +120,8 @@ pub struct Session {
     udp: Arc<Udp>,
     input: Mutex<Option<Arc<Injector>>>,
     clipboard: Mutex<Option<Arc<Clipboard>>>,
+    /// 控制端发来的剪贴板图片分片重组器（控制读线程独占访问）。
+    clip_image_rx: Mutex<ClipImageRx>,
     privacy: Mutex<Privacy>,
     /// Picture sent by the viewer for this session's privacy screen (T_PRIVACY_IMAGE).
     privacy_image: Mutex<PrivacyImageState>,
@@ -410,6 +412,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         udp: server.udp.clone(),
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
+        clip_image_rx: Mutex::new(ClipImageRx::default()),
         privacy: Mutex::new(Privacy::default()),
         privacy_image: Mutex::new(PrivacyImageState::default()),
         privacy_tx: Mutex::new(None),
@@ -529,18 +532,52 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     }
     if granted & F_CLIPBOARD != 0 {
         let (c, shelf) = (ctl.clone(), session.shelf.clone());
+        let clip_send_gen = Arc::new(AtomicU64::new(0));
+        let clip_image_id = Arc::new(AtomicU32::new(0));
         let cb = clipboard::start(granted & F_FILE_CLIP != 0, move |copied| match copied {
             Copied::Text(text) => {
+                clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut w = Writer::with_capacity(text.len() + 1);
                 w.u8(CLIP_TEXT).bytes(text.as_bytes());
                 c.send(T_CLIPBOARD, &w.0);
             }
+            Copied::Image(png) => {
+                if png.is_empty() || png.len() > CLIP_IMAGE_MAX || !is_png(&png) {
+                    return;
+                }
+                let gen = clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
+                let mut id = clip_image_id.fetch_add(1, Relaxed).wrapping_add(1);
+                if id == 0 {
+                    id = clip_image_id.fetch_add(1, Relaxed).wrapping_add(1);
+                }
+                let c2 = c.clone();
+                let gen_ref = clip_send_gen.clone();
+                // 独立线程分片发送，避免大图网络写阻塞剪贴板消息窗口线程
+                let _ = std::thread::Builder::new().name("host-clip-image".into()).spawn(move || {
+                    let total = png.len() as u32;
+                    let mut offset = 0usize;
+                    while offset < png.len() {
+                        if c2.stop.load(Relaxed) || gen_ref.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        let end = (offset + CLIP_IMAGE_CHUNK).min(png.len());
+                        let payload = encode_clip_image_chunk(id, total, offset as u32, &png[offset..end]);
+                        if !c2.send(T_CLIPBOARD, &payload) {
+                            return;
+                        }
+                        offset = end;
+                    }
+                    log(format!("sent clipboard image {} bytes (id {id})", png.len()));
+                });
+            }
             Copied::Files(paths) => {
+                clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let clip = shelf.offer(paths);
                 log(format!("copied here: {} ({:?} files, {:?} bytes), clip {}", clip.label(), clip.files, clip.total, clip.id));
                 c.send(T_CLIPBOARD, &clip.encode());
             }
             Copied::ClearFiles => {
+                clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 c.send(T_CLIPBOARD, &crate::files::ClipFiles::empty().encode());
             }
         });
@@ -659,11 +696,20 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
         T_PRIVACY_IMAGE => privacy_image_chunk(s, &mut r),
         T_CLIPBOARD => match r.u8() {
             Some(CLIP_TEXT) => {
+                s.clip_image_rx.lock().unwrap().reset();
                 if let (Ok(text), Some(cb)) = (String::from_utf8(r.rest().to_vec()), s.clipboard.lock().unwrap().clone()) {
                     cb.apply(text);
                 }
             }
+            Some(CLIP_IMAGE) => {
+                if let Some(png) = s.clip_image_rx.lock().unwrap().push(r.rest()) {
+                    if let Some(cb) = s.clipboard.lock().unwrap().clone() {
+                        cb.apply_image(png);
+                    }
+                }
+            }
             Some(CLIP_FILES) if s.file_clip_bidir => {
+                s.clip_image_rx.lock().unwrap().reset();
                 if let (Some(clip), Some(cb)) = (crate::files::ClipFiles::decode(r.rest()), s.clipboard.lock().unwrap().clone()) {
                     if clip.tops.is_empty() {
                         cb.withdraw_files();

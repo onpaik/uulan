@@ -23,6 +23,7 @@ enum {
     UULAN_EV_NOTICE = 8,        // data = UTF-8 text for the user (shown as a toast)
     UULAN_EV_TRANSFER = 9,      // data = UTF-8 JSON array [{dir, title, detail, fraction, cancelling}]
     UULAN_EV_CHROMA = 10,       // a=mode (0=4:2:0, 1=4:4:4)
+    UULAN_EV_CLIPBOARD_IMAGE = 11, // data = PNG bytes
 };
 
 typedef void (*uulan_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, bool key);
@@ -56,6 +57,8 @@ void uulan_net_mouse_button(const UulanNet *h, uint8_t button, bool down, uint16
 void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy);
 void uulan_net_release_all(const UulanNet *h);
 void uulan_net_clipboard(const UulanNet *h, const char *text);
+/// 发送 PNG 图片到被控端剪贴板（分片通过 T_CLIPBOARD format 2 传输）。
+void uulan_net_clipboard_image(const UulanNet *h, const uint8_t *data, size_t len);
 /// Announces copied files on the viewer's clipboard to the host (JSON {id, label, files, total,
 /// tops: [[name, is_dir]]}; empty tops withdraws).
 void uulan_net_clipboard_files(const UulanNet *h, const char *clip_json);

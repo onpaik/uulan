@@ -91,6 +91,13 @@ pub const CLIP_TEXT: u8 = 0;
 /// Bidirectional (H -> C under F_FILE_CLIP; C -> H under F_FILE_CLIP_BIDIR): files on the
 /// sender's clipboard (ids for FILE_LIST / FILE_GET), see files::ClipFiles. Empty tops = withdraw.
 pub const CLIP_FILES: u8 = 1;
+/// 双向剪贴板图片（PNG 分片，协商 F_CLIPBOARD 即可发送，旧端安全忽略）：
+/// u32 image_id（非 0 单调递增）, u32 total_len（1..=CLIP_IMAGE_MAX）, u32 offset, bytes chunk。
+pub const CLIP_IMAGE: u8 = 2;
+/// 单片最大负载（64 KiB），兼顾控制连接上的键鼠实时性与单包 1 MiB 上限。
+pub const CLIP_IMAGE_CHUNK: usize = 64 * 1024;
+/// 剪贴板单张 PNG 图片体积上限（32 MiB）。
+pub const CLIP_IMAGE_MAX: usize = 32 << 20;
 
 // Telemetry / StreamTargets schema & flag bits
 /// 2 = schema 1 + u32 pkts_expected_big, u32 pkts_missing_big (frames > BIG_FRAME_PKTS fragments).
@@ -316,4 +323,66 @@ pub fn read_displays(r: &mut Reader) -> Option<Vec<DisplayInfo>> {
         v.push(DisplayInfo { id: r.u32()?, width: r.u16()?, height: r.u16()?, main: r.u8()? != 0, name: r.str8()? });
     }
     Some(v)
+}
+
+/// 判断字节流是否带有标准 PNG 魔数头。
+pub fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+}
+
+/// 编码一条 `T_CLIPBOARD` 图片分片载荷（包含首字节 `CLIP_IMAGE`）。
+pub fn encode_clip_image_chunk(image_id: u32, total_len: u32, offset: u32, chunk: &[u8]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(13 + chunk.len());
+    w.u8(CLIP_IMAGE).u32(image_id).u32(total_len).u32(offset).bytes(chunk);
+    w.0
+}
+
+/// 剪贴板 PNG 图片分片重组器（控制连接读线程使用）。
+#[derive(Default)]
+pub struct ClipImageRx {
+    image_id: u32,
+    total: usize,
+    buf: Vec<u8>,
+}
+
+impl ClipImageRx {
+    /// 清空未完成的分片缓存（例如收到新的文本或文件剪贴板消息时调用）。
+    pub fn reset(&mut self) {
+        self.image_id = 0;
+        self.total = 0;
+        self.buf.clear();
+    }
+
+    /// 喂入一条 `CLIP_IMAGE` 载荷（不含首字节 format），拼齐且校验 PNG 魔数通过后返回完整字节。
+    pub fn push(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut r = Reader::new(payload);
+        let id = r.u32()?;
+        let total = r.u32()? as usize;
+        let offset = r.u32()? as usize;
+        let chunk = r.rest();
+        if id == 0 || total == 0 || total > CLIP_IMAGE_MAX || chunk.is_empty() || chunk.len() > CLIP_IMAGE_CHUNK {
+            self.reset();
+            return None;
+        }
+        if offset.checked_add(chunk.len()).is_none_or(|end| end > total) {
+            self.reset();
+            return None;
+        }
+        if offset == 0 {
+            self.image_id = id;
+            self.total = total;
+            self.buf = Vec::with_capacity(total.min(4 << 20));
+        }
+        if self.image_id != id || self.total != total || self.buf.len() != offset {
+            self.reset();
+            return None;
+        }
+        self.buf.extend_from_slice(chunk);
+        if self.buf.len() == self.total {
+            let done = std::mem::take(&mut self.buf);
+            self.reset();
+            return is_png(&done).then_some(done);
+        }
+        None
+    }
 }

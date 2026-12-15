@@ -63,6 +63,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 Event::ClipboardFiles(c) => {
                     eprintln!("files copied on host: clip {} {} ({:?} files, {:?} bytes)", c.id, c.label(), c.files, c.total);
                 }
+                Event::ClipboardImage(bytes) => {
+                    eprintln!("image copied on host: {} bytes (PNG)", bytes.len());
+                }
                 Event::StreamTargets { reason, fps, kbps, revision } => {
                     if ctl.is_none() {
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");

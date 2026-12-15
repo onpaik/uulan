@@ -104,6 +104,8 @@ pub enum Event {
     Clipboard(String),
     /// Files were copied on the host (F_FILE_CLIP).
     ClipboardFiles(crate::files::ClipFiles),
+    /// 对端复制了图片（完整 PNG 字节流）。
+    ClipboardImage(Vec<u8>),
     StreamTargets {
         #[allow(dead_code)]
         reason: u8,
@@ -571,6 +573,10 @@ pub struct InputSender {
     /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
     /// Some(None) = cleared/black, Some(Some(h)) = sent that picture).
     sent_privacy_image: Mutex<Option<Option<u64>>>,
+    /// 剪贴板发送代际（用于新复制到来时中止旧图片剩余分片）。
+    clip_send_gen: AtomicU64,
+    /// 剪贴板图片单调递增序号（非 0）。
+    clip_image_id: AtomicU32,
 }
 
 impl InputSender {
@@ -620,6 +626,7 @@ impl InputSender {
 
     /// Plain text for the remote clipboard.
     pub fn clipboard(&self, text: &str) {
+        self.clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut w = Writer::with_capacity(text.len() + 1);
         w.u8(CLIP_TEXT).bytes(text.as_bytes());
         if w.0.len() < (1 << 20) - 16 {
@@ -630,9 +637,33 @@ impl InputSender {
     /// Announce copied files on the viewer's clipboard to the host (T_CLIPBOARD format 1).
     /// Only effective when `SessionInfo::file_clip_bidir` is true.
     pub fn clipboard_files(&self, clip: &crate::files::ClipFiles) {
+        self.clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let payload = clip.encode();
         if payload.len() < (1 << 20) - 16 {
             self.tcp_send(T_CLIPBOARD, &payload);
+        }
+    }
+
+    /// 分片发送剪贴板 PNG 图片到被控端（T_CLIPBOARD format 2）。
+    pub fn clipboard_image(&self, png: &[u8]) {
+        if png.is_empty() || png.len() > CLIP_IMAGE_MAX || !is_png(png) {
+            return;
+        }
+        let gen = self.clip_send_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
+        let mut id = self.clip_image_id.fetch_add(1, Relaxed).wrapping_add(1);
+        if id == 0 {
+            id = self.clip_image_id.fetch_add(1, Relaxed).wrapping_add(1);
+        }
+        let total = png.len() as u32;
+        let mut offset = 0usize;
+        while offset < png.len() {
+            if self.clip_send_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+            }
+            let end = (offset + CLIP_IMAGE_CHUNK).min(png.len());
+            let payload = encode_clip_image_chunk(id, total, offset as u32, &png[offset..end]);
+            self.tcp_send(T_CLIPBOARD, &payload);
+            offset = end;
         }
     }
 
@@ -1043,6 +1074,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         // Ctrl<->Win only makes Ctrl+C mean Cmd+C on a Mac; a Windows host gets keys as they are.
         swap_ctrl_cmd: AtomicBool::new(p.swap_ctrl_cmd && info.host_os == OS_MAC),
         sent_privacy_image: Mutex::new(None),
+        clip_send_gen: AtomicU64::new(0),
+        clip_image_id: AtomicU32::new(0),
     });
 
     let (ev_tx, ev_rx) = channel();
@@ -1058,6 +1091,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             raise_thread_priority();
             let mut last_targets_rev: Option<u32> = None;
+            let mut clip_image_rx = ClipImageRx::default();
             let reason = loop {
                 if stop.load(Relaxed) {
                     return; // closed on purpose: no Disconnected event
@@ -1068,6 +1102,27 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                             let mut r = Reader::new(&body);
                             if let (Some(w), Some(h), Some(id)) = (r.u16(), r.u16(), r.u32()) {
                                 stats.pending_size.store((w as u64) << 48 | (h as u64) << 32 | id as u64, Relaxed);
+                            }
+                            continue;
+                        }
+                        if ty == T_CLIPBOARD {
+                            let mut r = Reader::new(&body);
+                            let ev = match r.u8() {
+                                Some(CLIP_IMAGE) => clip_image_rx.push(r.rest()).map(Event::ClipboardImage),
+                                Some(CLIP_TEXT) => {
+                                    clip_image_rx.reset();
+                                    Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned()))
+                                }
+                                Some(CLIP_FILES) => {
+                                    clip_image_rx.reset();
+                                    crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles)
+                                }
+                                _ => None,
+                            };
+                            if let Some(ev) = ev {
+                                if ev_tx.send(ev).is_err() {
+                                    break "receiver gone".to_string();
+                                }
                             }
                             continue;
                         }
@@ -1941,6 +1996,8 @@ mod tests {
             last_kf_req_us: AtomicU64::new(0),
             swap_ctrl_cmd: AtomicBool::new(false),
             sent_privacy_image: Mutex::new(None),
+            clip_send_gen: AtomicU64::new(0),
+            clip_image_id: AtomicU32::new(0),
         });
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());
@@ -2242,5 +2299,114 @@ mod tests {
         let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
         assert_eq!(err.to_string(), HELLO_ACK_CLOSED);
         srv.join().unwrap();
+    }
+
+    fn fake_png(len: usize, seed: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len.max(8));
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        for i in 8..len {
+            out.push(seed.wrapping_add((i & 0xFF) as u8));
+        }
+        out
+    }
+
+    #[test]
+    fn clip_image_reassembly_single_and_multi_chunk() {
+        let mut rx = ClipImageRx::default();
+        // 单片 PNG
+        let small = fake_png(128, 0x11);
+        let p = encode_clip_image_chunk(1, small.len() as u32, 0, &small);
+        assert_eq!(p[0], CLIP_IMAGE);
+        assert_eq!(rx.push(&p[1..]), Some(small));
+
+        // 多片 PNG（跨 3 个 64 KiB 分片）
+        let big = fake_png(CLIP_IMAGE_CHUNK * 2 + 1234, 0x42);
+        let mut got = None;
+        let mut off = 0usize;
+        while off < big.len() {
+            let end = (off + CLIP_IMAGE_CHUNK).min(big.len());
+            let pkt = encode_clip_image_chunk(2, big.len() as u32, off as u32, &big[off..end]);
+            got = rx.push(&pkt[1..]);
+            off = end;
+            if off < big.len() {
+                assert!(got.is_none());
+            }
+        }
+        assert_eq!(got, Some(big));
+    }
+
+    #[test]
+    fn clip_image_reassembly_interrupt_and_validation() {
+        let mut rx = ClipImageRx::default();
+        let img1 = fake_png(CLIP_IMAGE_CHUNK + 512, 0x10);
+        let img2 = fake_png(CLIP_IMAGE_CHUNK + 256, 0x20);
+        // 先喂图 1 的第一片，再被图 2 打断
+        let p1 = encode_clip_image_chunk(1, img1.len() as u32, 0, &img1[..CLIP_IMAGE_CHUNK]);
+        assert!(rx.push(&p1[1..]).is_none());
+        let p2a = encode_clip_image_chunk(2, img2.len() as u32, 0, &img2[..CLIP_IMAGE_CHUNK]);
+        let p2b = encode_clip_image_chunk(2, img2.len() as u32, CLIP_IMAGE_CHUNK as u32, &img2[CLIP_IMAGE_CHUNK..]);
+        assert!(rx.push(&p2a[1..]).is_none());
+        assert_eq!(rx.push(&p2b[1..]), Some(img2));
+
+        // 非 PNG 魔数应被拒绝
+        let bad = vec![0x00; 32];
+        let p_bad = encode_clip_image_chunk(3, bad.len() as u32, 0, &bad);
+        assert!(rx.push(&p_bad[1..]).is_none());
+
+        // id = 0 / 超上限 / 越界 offset 均安全拒绝
+        let ok = fake_png(64, 0x33);
+        let p_zero_id = encode_clip_image_chunk(0, ok.len() as u32, 0, &ok);
+        assert!(rx.push(&p_zero_id[1..]).is_none());
+        let p_too_big = encode_clip_image_chunk(4, (CLIP_IMAGE_MAX + 1) as u32, 0, &ok);
+        assert!(rx.push(&p_too_big[1..]).is_none());
+        let p_bad_off = encode_clip_image_chunk(5, ok.len() as u32, 32, &ok);
+        assert!(rx.push(&p_bad_off[1..]).is_none());
+    }
+
+    #[test]
+    fn clipboard_image_bidirectional_tcp_round_trip() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h2c_png = fake_png(CLIP_IMAGE_CHUNK + 777, 0x5A);
+        let c2h_png = fake_png(CLIP_IMAGE_CHUNK + 999, 0xA5);
+        let h2c_send = h2c_png.clone();
+        let c2h_expect = c2h_png.clone();
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (ty, _) = read_msg(&mut s).unwrap();
+            assert_eq!(ty, T_HELLO);
+            write_msg(&mut s, T_HELLO_ACK, &hello_ack_payload()).unwrap();
+
+            // 模拟被控端分片发送 PNG 到主控端（H -> C）
+            let mut off = 0usize;
+            while off < h2c_send.len() {
+                let end = (off + CLIP_IMAGE_CHUNK).min(h2c_send.len());
+                let pkt = encode_clip_image_chunk(7, h2c_send.len() as u32, off as u32, &h2c_send[off..end]);
+                write_msg(&mut s, T_CLIPBOARD, &pkt).unwrap();
+                off = end;
+            }
+
+            // 接收主控端发来的分片 PNG（C -> H）
+            let mut rx = ClipImageRx::default();
+            loop {
+                let (ty, body) = read_msg(&mut s).unwrap();
+                if ty == T_CLIPBOARD && body.first() == Some(&CLIP_IMAGE) {
+                    if let Some(done) = rx.push(&body[1..]) {
+                        assert_eq!(done, c2h_expect);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = connect("127.0.0.1", port, &test_params()).expect("connect should succeed");
+        match client.events.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Event::ClipboardImage(got) => assert_eq!(got, h2c_png),
+            _ => panic!("expected ClipboardImage event from host"),
+        }
+        client.input.clipboard_image(&c2h_png);
+        srv.join().unwrap();
+        drop(client);
     }
 }

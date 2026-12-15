@@ -87,6 +87,10 @@ public enum P {
     /// Clipboard message formats (the payload's first byte; a payload without one is text).
     public static let clipText: UInt8 = 0
     public static let clipFiles: UInt8 = 1
+    /// 双向剪贴板 PNG 图片分片（u32 image_id, u32 total_len, u32 offset, bytes chunk）。
+    public static let clipImage: UInt8 = 2
+    public static let clipImageChunk = 64 * 1024
+    public static let clipImageMax = 32 << 20
 
     // UDP
     public static let video: UInt8 = 0x10

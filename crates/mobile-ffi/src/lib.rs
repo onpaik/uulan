@@ -42,6 +42,7 @@ pub(crate) const EV_CLIPBOARD_FILES: u32 = 7;
 pub(crate) const EV_NOTICE: u32 = 8;
 pub(crate) const EV_TRANSFER: u32 = 9;
 pub(crate) const EV_CHROMA: u32 = 10;
+pub(crate) const EV_CLIPBOARD_IMAGE: u32 = 11;
 
 pub(crate) const CLOSED_RETRY: u32 = 1 << 0;
 pub(crate) const CLOSED_BY_HOST_BYE: u32 = 1 << 1;
@@ -517,6 +518,9 @@ where
                         Event::ClipboardFiles(c) => {
                             on_event(EV_CLIPBOARD_FILES, c.id, 0, 0, 0, 0, clip_json(&c).to_string().as_bytes())
                         }
+                        Event::ClipboardImage(png) => {
+                            on_event(EV_CLIPBOARD_IMAGE, 0, 0, 0, 0, 0, &png)
+                        }
                         // a = the state, data = what to tell the user (may be empty).
                         Event::Privacy(state) => {
                             let (note, resend) = privacy.lock().unwrap().on_state(state);
@@ -666,6 +670,14 @@ pub unsafe extern "C" fn uulan_net_release_all(h: *const NetSession) {
 pub unsafe extern "C" fn uulan_net_clipboard(h: *const NetSession, text: *const c_char) {
     if !h.is_null() {
         (*h).input.clipboard(&str_arg(text));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_clipboard_image(h: *const NetSession, data: *const u8, len: usize) {
+    if !h.is_null() && !data.is_null() && len > 0 {
+        let bytes = std::slice::from_raw_parts(data, len);
+        (*h).input.clipboard_image(bytes);
     }
 }
 

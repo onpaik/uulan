@@ -946,6 +946,15 @@ impl Ui {
                         self.announced_files.set(false);
                     }
                 }
+                Event::ClipboardImage(png) => {
+                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+                    self.ole_clip.invalidate();
+                    if let Some(seq) = clipboard::set_image_png(self.hwnd, &png) {
+                        self.clip_seq.set(seq);
+                        self.announced_file_seq.set(None);
+                        self.announced_files.set(false);
+                    }
+                }
                 Event::ClipboardFiles(clip) => self.on_host_copied(clip),
                 Event::StreamTargets { .. } => {
                     // Live target_fps / target_kbps are already stored atomically on Stats by tcp-rx.
@@ -1272,10 +1281,26 @@ impl Ui {
         if !enabled {
             return;
         }
-        if bidir && clipboard::has_files() {
+        if bidir && clipboard::has_files() && !clipboard::has_png_format() {
             let paths = shell::clipboard_files();
             if !paths.is_empty() {
                 self.announce_local_files(paths, seq);
+                return;
+            }
+        }
+        if clipboard::has_image()
+            && (!clipboard::has_text() || (clipboard::has_png_format() && !clipboard::has_rich_text_or_table()))
+        {
+            if let (Some(png), Some(input)) = (clipboard::get_image_png(self.hwnd), self.input()) {
+                if bidir && self.announced_files.replace(false) {
+                    self.announced_file_seq.set(None);
+                    self.local_shelf.clear();
+                    input.clipboard_files(&crate::files::ClipFiles::empty());
+                } else {
+                    self.announced_file_seq.set(None);
+                    self.announced_files.set(false);
+                }
+                input.clipboard_image(&png);
                 return;
             }
         }

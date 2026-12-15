@@ -266,6 +266,11 @@ final class Session {
     /// Protected by `stateLock`: monotonic generation for remote clipboard offers & local file flag.
     private var remoteClipGen: UInt64 = 0
     private var announcedLocalFiles = false
+    /// Protected by `stateLock`: 发送端剪贴板代际与图片序号（用于新复制打断旧大图分片）。
+    private var clipSendGen: UInt64 = 0
+    private var clipImageId: UInt32 = 0
+    /// 仅在控制连接读线程访问：重组主控端发来的剪贴板图片分片。
+    private var clipImageRx = ClipImageReassembler()
     private var awdl: AwdlGuard.Hold?
     private var awake: DisplayAwake?
     /// Holds a VirtualScreen.acquire (released in stop).
@@ -644,6 +649,7 @@ final class Session {
             send: { [weak self] text in
                 guard let self else { return }
                 self.withdrawRemoteFiles(clearPasteboard: false)
+                _ = self.bumpClipSendGen()
                 let wasFiles = self.takeAnnouncedLocalFiles()
                 self.clipQueue.async { [weak self] in
                     if wasFiles { uulan_host_clear_files() }
@@ -652,15 +658,33 @@ final class Session {
                     self?.send(P.clipboard, w.bytes)
                 }
             },
+            sendImage: { [weak self] payload in
+                guard let self else { return }
+                self.withdrawRemoteFiles(clearPasteboard: false)
+                let gen = self.bumpClipSendGen()
+                let wasFiles = self.takeAnnouncedLocalFiles()
+                self.clipQueue.async { [weak self] in
+                    guard let self, self.isLive, gen == self.currentClipSendGen() else { return }
+                    if wasFiles {
+                        uulan_host_clear_files()
+                        if flags & P.flagFileClip != 0 {
+                            self.announceFiles([])
+                        }
+                    }
+                    self.sendClipboardImage(payload, gen: gen)
+                }
+            },
             sendFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] paths in
                 guard let self else { return }
                 self.withdrawRemoteFiles(clearPasteboard: false)
+                _ = self.bumpClipSendGen()
                 self.setAnnouncedLocalFiles(true)
                 self.clipQueue.async { [weak self] in self?.announceFiles(paths) }
             },
             onWithdrawLocalFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] in
                 guard let self else { return }
                 self.withdrawRemoteFiles(clearPasteboard: false)
+                _ = self.bumpClipSendGen()
                 if self.takeAnnouncedLocalFiles() {
                     self.clipQueue.async { [weak self] in
                         uulan_host_clear_files()
@@ -1249,6 +1273,7 @@ final class Session {
         case P.clipboard:
             guard let fmt = r.u8() else { return }
             if fmt == P.clipText {
+                clipImageRx.reset()
                 guard let bytes = r.bytes(r.remaining), let text = String(bytes: bytes, encoding: .utf8) else { return }
                 withdrawRemoteFiles()
                 if takeAnnouncedLocalFiles() {
@@ -1256,10 +1281,20 @@ final class Session {
                 }
                 cb?.apply(text)
             } else if fmt == P.clipFiles {
+                clipImageRx.reset()
                 guard fileClipBidir else { return }
                 let bytes = r.bytes(r.remaining) ?? []
                 guard let clip = ViewerSession.decodeClip(bytes) else { return }
                 handleRemoteClipFiles(clip)
+            } else if fmt == P.clipImage {
+                let bytes = r.bytes(r.remaining) ?? []
+                if let png = clipImageRx.push(bytes) {
+                    withdrawRemoteFiles()
+                    if takeAnnouncedLocalFiles() {
+                        clipQueue.async { uulan_host_clear_files() }
+                    }
+                    cb?.applyImage(png)
+                }
             }
         case P.privacy:
             setPrivacy(r.u8() ?? P.privacyModeOff)
@@ -1343,6 +1378,49 @@ final class Session {
         let was = announcedLocalFiles
         announcedLocalFiles = false
         return was
+    }
+
+    private func bumpClipSendGen() -> UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        clipSendGen &+= 1
+        return clipSendGen
+    }
+
+    private func currentClipSendGen() -> UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return clipSendGen
+    }
+
+    private func nextClipImageId() -> UInt32 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        clipImageId &+= 1
+        if clipImageId == 0 { clipImageId = 1 }
+        return clipImageId
+    }
+
+    /// 在 `clipQueue` 将本机剪贴板图片转为 PNG 并分片发送到控制端。
+    private func sendClipboardImage(_ payload: ClipboardImagePayload, gen: UInt64) {
+        guard isLive, gen == currentClipSendGen(), let png = payload.toPNG(), !png.isEmpty else { return }
+        guard png.count <= P.clipImageMax else {
+            log("host: clipboard image too large (\(png.count) bytes > \(P.clipImageMax)), skipping")
+            return
+        }
+        let id = nextClipImageId()
+        let total = UInt32(png.count)
+        var offset = 0
+        while offset < png.count {
+            guard isLive, gen == currentClipSendGen() else { return }
+            let end = min(offset + P.clipImageChunk, png.count)
+            var w = Writer(capacity: 13 + (end - offset))
+            w.u8(P.clipImage)
+            w.u32(id)
+            w.u32(total)
+            w.u32(UInt32(offset))
+            w.raw(png[offset..<end])
+            send(P.clipboard, w.bytes)
+            offset = end
+        }
+        log("host: sent clipboard image \(png.count) bytes (id \(id))")
     }
 
     private func handleRemoteClipFiles(_ clip: [String: Any]) {

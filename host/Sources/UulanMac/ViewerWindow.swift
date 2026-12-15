@@ -194,6 +194,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var fetchedClipCache: [UInt32: [String]] = [:]
     /// Monotonic generation for host clipboard offers on the main thread; discards stale async offers.
     private var hostClipGen: UInt64 = 0
+    /// 主控端本地剪贴板发送代际（用于新复制到来时跳过旧图片转码发送）。
+    private let localClipGenLock = NSLock()
+    private var localClipGen: UInt64 = 0
     private var announcedLocalFiles = false
     private let clipQueue = DispatchQueue(label: "uulan.viewer.clipboard", qos: .userInitiated)
     /// Keys whose down went to a paste here rather than to the host (legacy fallback only): their repeats and up too.
@@ -655,6 +658,17 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
+    private func bumpLocalClipGen() -> UInt64 {
+        localClipGenLock.lock(); defer { localClipGenLock.unlock() }
+        localClipGen &+= 1
+        return localClipGen
+    }
+
+    private func currentLocalClipGen() -> UInt64 {
+        localClipGenLock.lock(); defer { localClipGenLock.unlock() }
+        return localClipGen
+    }
+
     private func startClipboard(checkExistingFiles: Bool) {
         clipboard?.stop()
         let bidir = session.info.fileClipBidir
@@ -665,6 +679,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 self.hostFiles?.withdraw()
                 self.hostFiles = nil
                 self.hostFilesChange = -1
+                _ = self.bumpLocalClipGen()
                 let wasFiles = self.announcedLocalFiles
                 self.announcedLocalFiles = false
                 let vid = self.viewerId
@@ -674,12 +689,39 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                     sess.clipboard(text)
                 }
             },
+            sendImage: { [weak self] payload in
+                guard let self, !self.closed else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+                let gen = self.bumpLocalClipGen()
+                let wasFiles = self.announcedLocalFiles
+                self.announcedLocalFiles = false
+                let vid = self.viewerId
+                let sess = self.session
+                self.clipQueue.async { [weak self] in
+                    guard let self, gen == self.currentLocalClipGen() else { return }
+                    if wasFiles {
+                        ViewerSession.clearViewerFiles(viewerId: vid)
+                        if bidir { sess.withdrawClipboardFiles() }
+                    }
+                    guard let png = payload.toPNG(), !png.isEmpty else { return }
+                    guard png.count <= P.clipImageMax else {
+                        log("viewer: clipboard image too large (\(png.count) bytes > \(P.clipImageMax)), skipping")
+                        return
+                    }
+                    guard gen == self.currentLocalClipGen() else { return }
+                    sess.clipboardImage(png)
+                }
+            },
             sendFiles: bidir ? { [weak self] paths in
                 guard let self, !self.closed else { return }
                 self.hostClipGen &+= 1
                 self.hostFiles?.withdraw()
                 self.hostFiles = nil
                 self.hostFilesChange = -1
+                _ = self.bumpLocalClipGen()
                 self.announcedLocalFiles = true
                 self.onEnsureFileLink?()
                 let vid = self.viewerId
@@ -695,6 +737,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 self.hostFiles?.withdraw()
                 self.hostFiles = nil
                 self.hostFilesChange = -1
+                _ = self.bumpLocalClipGen()
                 self.withdrawLocalFilesIfNeeded()
             } : nil,
             onLocalOverwrite: { [weak self] in
@@ -869,6 +912,18 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             }
             onHostText?()
             clipboard?.apply(text)
+        case let .clipboardImage(png):
+            hostClipGen &+= 1
+            hostFiles?.withdraw()
+            hostFiles = nil
+            hostFilesChange = -1
+            if announcedLocalFiles {
+                announcedLocalFiles = false
+                let vid = viewerId
+                clipQueue.async { ViewerSession.clearViewerFiles(viewerId: vid) }
+            }
+            onHostText?()
+            clipboard?.applyImage(png)
         case let .clipboardFiles(json):
             guard clipboard != nil, session.info.fileClip,
                   var clip = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]

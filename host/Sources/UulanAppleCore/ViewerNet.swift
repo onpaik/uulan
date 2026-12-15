@@ -19,6 +19,7 @@ public enum UulanEventKind {
     public static let notice: UInt32 = 8
     public static let transfer: UInt32 = 9
     public static let chroma: UInt32 = 10
+    public static let clipboardImage: UInt32 = 11
 }
 
 public struct ViewerCloseFlags: Equatable, Sendable {
@@ -180,6 +181,8 @@ public enum ViewerEvent {
     case clipboard(String)
     /// Files were copied on the host: JSON {id, label, files, total, tops}.
     case clipboardFiles(String)
+    /// 对端复制了图片（完整 PNG 字节流）。
+    case clipboardImage(Data)
     /// The host's privacy screen state (P.privacyOff / On / Unsupported / DisplaysOff / OffAtHost),
     /// and what to tell the user about it (may be empty).
     case privacy(UInt8, String)
@@ -234,6 +237,7 @@ public struct UulanViewerFFI {
     public var scroll: (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16) -> Void
     public var releaseAll: (_ handle: OpaquePointer) -> Void
     public var clipboard: (_ handle: OpaquePointer, _ text: String) -> Void
+    public var clipboardImage: (_ handle: OpaquePointer, _ png: Data) -> Void
     public var clipboardFiles: (_ handle: OpaquePointer, _ clipJson: String) -> Void
     public var withdrawClipboardFiles: (_ handle: OpaquePointer) -> Void
     public var viewport: (_ handle: OpaquePointer, _ width: UInt32, _ height: UInt32) -> Void
@@ -272,6 +276,7 @@ public struct UulanViewerFFI {
         scroll: @escaping (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16) -> Void,
         releaseAll: @escaping (_ handle: OpaquePointer) -> Void,
         clipboard: @escaping (_ handle: OpaquePointer, _ text: String) -> Void,
+        clipboardImage: @escaping (_ handle: OpaquePointer, _ png: Data) -> Void = { _, _ in },
         clipboardFiles: @escaping (_ handle: OpaquePointer, _ clipJson: String) -> Void,
         withdrawClipboardFiles: @escaping (_ handle: OpaquePointer) -> Void,
         viewport: @escaping (_ handle: OpaquePointer, _ width: UInt32, _ height: UInt32) -> Void,
@@ -306,6 +311,7 @@ public struct UulanViewerFFI {
         self.scroll = scroll
         self.releaseAll = releaseAll
         self.clipboard = clipboard
+        self.clipboardImage = clipboardImage
         self.clipboardFiles = clipboardFiles
         self.withdrawClipboardFiles = withdrawClipboardFiles
         self.viewport = viewport
@@ -357,6 +363,12 @@ public struct UulanViewerFFI {
         scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
         releaseAll: { h in uulan_net_release_all(h) },
         clipboard: { h, text in uulan_net_clipboard(h, text) },
+        clipboardImage: { h, png in
+            png.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress, !png.isEmpty else { return }
+                uulan_net_clipboard_image(h, base, png.count)
+            }
+        },
         clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
         withdrawClipboardFiles: { h in uulan_net_withdraw_clipboard_files(h) },
         viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
@@ -695,6 +707,8 @@ public final class ViewerSession {
 
     public func clipboard(_ text: String) { ffi.clipboard(h, text) }
 
+    public func clipboardImage(_ png: Data) { ffi.clipboardImage(h, png) }
+
     public func clipboardFiles(_ clipJson: String) { ffi.clipboardFiles(h, clipJson) }
 
     public func withdrawClipboardFiles() { ffi.withdrawClipboardFiles(h) }
@@ -820,6 +834,8 @@ private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32
         s.deliver(.clipboard(String(decoding: bytes, as: UTF8.self)))
     case UulanEventKind.clipboardFiles:
         s.deliver(.clipboardFiles(String(decoding: bytes, as: UTF8.self)))
+    case UulanEventKind.clipboardImage:
+        s.deliver(.clipboardImage(Data(bytes)))
     case UulanEventKind.privacy:
         s.deliver(.privacy(UInt8(truncatingIfNeeded: a), String(decoding: bytes, as: UTF8.self)))
     case UulanEventKind.notice:

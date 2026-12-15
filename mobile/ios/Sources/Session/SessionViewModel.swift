@@ -322,6 +322,8 @@ final class SessionViewModel: ObservableObject {
             onCursorUpdated?(cursorShapes[id], streamSize)
         case let .clipboard(text):
             applyRemoteClipboard(text)
+        case let .clipboardImage(png):
+            applyRemoteClipboardImage(png)
         case let .clipboardFiles(json):
             if let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
                let label = obj["label"] as? String, !label.isEmpty {
@@ -825,6 +827,12 @@ final class SessionViewModel: ObservableObject {
         guard settings.clipboard else { return }
         lastAppliedRemoteText = text
         UIPasteboard.general.string = text
+        lastPasteboardChangeCount = UIPasteboard.general.changeCount
+    }
+
+    private func applyRemoteClipboardImage(_ png: Data) {
+        guard settings.clipboard, !png.isEmpty else { return }
+        UIPasteboard.general.setData(png, forType: "public.png")
         lastPasteboardChangeCount = UIPasteboard.general.changeCount
     }
 

@@ -26,7 +26,7 @@ u8  type
 | 0x07 CursorShape | H→C | u32 id, u16 hot_x, u16 hot_y, u16 w, u16 h, w*h*4 字节 BGRA（非预乘） |
 | 0x08 CursorSet | H→C | u32 id（之前发过的形状） |
 | 0x09 ReleaseAll | C→H | 空（失焦时释放所有按键） |
-| 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本，1=本端复制了文件；H→C 需协商 `F_FILE_CLIP`，C→H 需协商 `F_FILE_CLIP_BIDIR`), 内容字节（文本换行用 `\n`；format 1 见「复制粘贴文件」） |
+| 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本，1=本端复制了文件；H→C 需协商 `F_FILE_CLIP`，C→H 需协商 `F_FILE_CLIP_BIDIR`，2=本端复制了图片 PNG 分片；双向协商 `F_CLIPBOARD` 即生效，旧端自动忽略), 内容字节（文本换行用 `\n`；format 1 见「复制粘贴文件」；format 2 为 `u32 image_id, u32 total_len, u32 offset, bytes chunk`，每片 ≤ 64 KiB，单图上限 32 MiB） |
 | 0x0B Bye | H→C | u8 reason（1=被另一台控制端顶替，2=在 Mac 上断开）；随后关闭连接。客户端据此决定是否自动重连 |
 | 0x0C StreamTargets | H→C | 12 字节小端（协商 `F_TELEMETRY` 时发送）：`u8 schema(=1), u8 reason(0=init,1=encode,2=decode,3=network,4=probe,5=rollback), u16 fps, u32 kbps, u32 revision` |
 | 0x20 Privacy | 双向 | C→H：u8 模式：0=关闭，1=隐私屏（黑屏遮盖），2=熄屏。H→C：每次变化后回 u8 状态：0 关，1 隐私屏开着，2 被控端不支持，3 熄屏开着，4 被控端本地的人按快捷键关掉了（Windows Ctrl+Alt+P，Mac ⌃⌥P）。隐私屏 = 被控端每块屏幕盖上黑色窗口（或控制端通过 `0x25 PrivacyImage` 发来的图片；本地的人看不到操作），这些窗口不进采集画面（Windows：`WDA_EXCLUDEFROMCAPTURE`，需 Windows 10 2004+；Mac：ScreenCaptureKit 的 `excludingWindows`），本地鼠标指针也藏起来。熄屏 = 在隐私屏之上再让显示器不出画面：Windows 开一块控制端屏幕大小的虚拟显示器、关掉实体显示器的输出（`SetDisplayConfig`），会话改推虚拟显示器（中途发 StreamSize），关闭时恢复原来的显示布局；Mac 把显示器的 gamma 调成全黑。做不到熄屏的被控端（没装系统服务 / 虚拟显示器驱动）退回隐私屏，回 1。会话结束时被控端自动关闭；控制端原地重连后按原来的模式重新打开。旧被控端只认 1，把 2 当成关闭、回 0，控制端据此改发 1；更旧的被控端不认识这条消息，不会回复 |

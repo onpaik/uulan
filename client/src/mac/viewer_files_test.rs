@@ -130,3 +130,18 @@ fn bidir_mac_ffi_clip_round_trip() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+extern "C" {
+    fn ls_clipboard_image_selftest() -> *mut c_char;
+    fn ls_free(p: *mut c_char);
+}
+
+#[test]
+fn mac_clipboard_image_selftest() {
+    let err = unsafe { ls_clipboard_image_selftest() };
+    if !err.is_null() {
+        let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { ls_free(err) };
+        panic!("macOS 剪贴板图片自测失败: {msg}");
+    }
+}
