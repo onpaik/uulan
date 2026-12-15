@@ -2109,7 +2109,8 @@ mod tests {
     /// their last fragment gets through, and a heartbeat follows each. One every 16 ms by a clock
     /// of its own, from `start` at frame 0: a busy computer's sleeps took too long to count on.
     fn black_hole(rx: &mut UdpRx, data: &[u8], start: u64, first: u32, ms: u64) -> u32 {
-        rx.mtu = 1280;
+        // 介于 SMALL_PAYLOAD 整包（1228 B）与 MAX_PAYLOAD 整包（1252 B）之间
+        rx.mtu = 1240;
         let end = first + (ms / 16) as u32;
         for fid in first..end {
             for i in 0..data.len().div_ceil(MAX_PAYLOAD) {

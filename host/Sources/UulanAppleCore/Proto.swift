@@ -4,7 +4,8 @@ import Foundation
 public enum P {
     public static let version: UInt16 = 2
     public static let magic: UInt16 = 0x4C53
-    public static let maxPayload = 1376
+    // 适配公司 VPN 1400 MTU：将单包视频负载降至 1200 字节，与 Rust 端保持一致
+    public static let maxPayload = 1200
     /// Video bytes per fragment once the viewer asked for small packets (smallPackets).
     public static let smallPayload = 1176
     /// Video packet flags: keyframe; fragments of smallPayload bytes.

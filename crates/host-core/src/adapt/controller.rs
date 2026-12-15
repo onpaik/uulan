@@ -208,9 +208,11 @@ impl AdaptiveController {
         // queue raises every round trip of the window, so judge by the smallest one (the viewer
         // pings every 50 ms). A radio that leaves the channel now and then (AWDL, power save)
         // raises only some: their p95 jumps while the minimum stays low.
+        // 跨城 VPN 正常基线 RTT 在 40ms 左右，去掉写死的 rtt_min_us > 25_000 绝对阈值，
+        // 仅按相对基线的排队延迟增长判断拥塞，避免正常高 RTT 链路持续误杀分辨率
         let queue_us = m.rtt_min_us.saturating_sub(base);
         let delay_bad =
-            m.client_fresh && m.rtt_min_us > 0 && base > 0 && (queue_us > base.max(10_000) || m.rtt_min_us > 25_000);
+            m.client_fresh && m.rtt_min_us > 0 && base > 0 && queue_us > (base / 2).max(15_000);
         let client_net_bad = loss_bad || delay_bad;
         self.last_net_bad = client_net_bad || local_net_bad;
         let net_bad = local_net_bad || client_net_bad;
@@ -466,6 +468,23 @@ mod tests {
         let r = c.tick(&q, t).unwrap();
         assert_eq!((r.reason, r.new_kbps), (REASON_NETWORK, 80_000));
         assert!(c.last_net_bad());
+    }
+
+    #[test]
+    fn high_rtt_vpn_baseline_does_not_cut_bitrate() {
+        let mut c = AdaptiveController::new(3440, 1440, 60, 60, 80_000, 0);
+        let mut t = 5_000_000;
+        let mut m = busy(60);
+        m.rtt_min_us = 45_000;
+        m.rtt_p95_us = 52_000;
+        // 跨城 VPN 正常 45~55ms 基线与轻度波动不应误判为拥塞降码率
+        for i in 0..10 {
+            m.rtt_min_us = if i % 2 == 0 { 45_000 } else { 52_000 };
+            assert_eq!(c.tick(&m, t), None);
+            assert!(!c.last_net_bad());
+            t += 1_000_000;
+        }
+        assert_eq!(c.kbps(), 80_000);
     }
 
     #[test]

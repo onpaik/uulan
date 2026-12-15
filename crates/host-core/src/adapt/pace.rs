@@ -7,8 +7,9 @@
 
 use crate::udp::DEFAULT_PACE_MBPS;
 
-pub const MIN_MBPS: u32 = 100;
-pub const MAX_MBPS: u32 = 900;
+// 适配跨城 VPN：放宽平滑发送速率下限与上限，避免关键帧 750 Mbps 突发冲爆 VPN 缓冲
+pub const MIN_MBPS: u32 = 20;
+pub const MAX_MBPS: u32 = 150;
 
 #[derive(Debug)]
 pub struct PaceController {
@@ -101,11 +102,11 @@ mod tests {
     fn burst_loss_cuts_then_recovers() {
         let mut p = PaceController::default();
         let mut t = 10_000_000;
-        assert_eq!(p.tick(2000, 100, 1000, 100, true, t), Some(525));
+        assert_eq!(p.tick(2000, 100, 1000, 100, true, t), Some(42));
         t += 1_000_000;
         assert_eq!(p.tick(2000, 100, 1000, 100, true, t), None); // held
         t += 1_000_000;
-        assert_eq!(p.tick(2000, 100, 1000, 100, true, t), Some(367));
+        assert_eq!(p.tick(2000, 100, 1000, 100, true, t), Some(29));
         // Clean: back up only after 15 s since the cut.
         let mut ups = vec![];
         for _ in 0..30 {
@@ -114,7 +115,7 @@ mod tests {
                 ups.push(m);
             }
         }
-        assert_eq!(ups.first(), Some(&422));
+        assert_eq!(ups.first(), Some(&33));
     }
 
     #[test]
@@ -123,13 +124,13 @@ mod tests {
         assert_eq!(p.tick(2000, 100, 1000, 50, true, 1), None);
         assert!(p.bitrate_may_cut(2));
         assert!(!p.bitrate_may_cut(6_000_000));
-        assert_eq!(p.mbps(), 750);
+        assert_eq!(p.mbps(), 60);
     }
 
     #[test]
     fn needs_fresh_big_traffic() {
-        let mut p = PaceController::new(600);
-        assert_eq!(p.mbps(), 600);
+        let mut p = PaceController::new(50);
+        assert_eq!(p.mbps(), 50);
         assert_eq!(p.tick(2000, 100, 100, 100, true, 1), None);
         assert_eq!(p.tick(2000, 100, 1000, 100, false, 1), None);
     }

@@ -2,7 +2,8 @@
 
 pub const VERSION: u16 = 2;
 pub const MAGIC: u16 = 0x4C53;
-pub const MAX_PAYLOAD: usize = 1376;
+// 适配公司 VPN 1400 MTU：将单包视频负载降至 1200 字节（整包 1252 字节），避免大帧 IP 分片丢包
+pub const MAX_PAYLOAD: usize = 1200;
 /// Video bytes per fragment once the viewer asked for small packets (T_SMALL_PACKETS): 1200 bytes
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;

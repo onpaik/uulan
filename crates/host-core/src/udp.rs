@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 const VIDEO_HEADER: usize = 24;
 const HISTORY: usize = 32;
-pub const DEFAULT_PACE_MBPS: u64 = 750;
+// 适配跨城 VPN：默认大帧平滑发送速率改为 60 Mbps，防止关键帧突发打满隧道
+pub const DEFAULT_PACE_MBPS: u64 = 60;
 
 /// Per-session callbacks for input that arrives over UDP.
 pub struct Handlers {
