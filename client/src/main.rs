@@ -35,6 +35,27 @@ use session::{SessionCtl, SessionEnd, SessionRequest};
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 
+// 编译期校验主程序与共享 UI 的版本号一致，防止关于页与检查更新读到旧版本号。
+const _: () = {
+    const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    assert!(
+        bytes_eq(env!("CARGO_PKG_VERSION").as_bytes(), uulan_ui::CRATE_VERSION.as_bytes()),
+        "client/Cargo.toml 与 crates/ui/Cargo.toml 的版本号必须保持一致"
+    );
+};
+
 const USAGE: &str = "\
 usage: uulan                      open the main window
        uulan --background         start in the tray / menu bar only

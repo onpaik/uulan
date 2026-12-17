@@ -240,11 +240,13 @@ jobs:
 
       - name: Tag matches the crate version
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' client/Cargo.toml | head -1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "tag $GITHUB_REF_NAME but client/Cargo.toml says $version" >&2
-            exit 1
-          fi
+          for manifest in client/Cargo.toml crates/ui/Cargo.toml crates/core/Cargo.toml crates/host-core/Cargo.toml; do
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)
+            if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "tag $GITHUB_REF_NAME but $manifest says $version" >&2
+              exit 1
+            fi
+          done
 
       - uses: actions/download-artifact@v4
         with:

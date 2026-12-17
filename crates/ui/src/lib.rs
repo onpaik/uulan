@@ -19,6 +19,9 @@ use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// uulan-ui 的编译期包版本号，供主程序校验与 client/Cargo.toml 保持一致。
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The app icon's pixels (RGBA, `size`×`size`), for packaging.
 pub fn app_icon_rgba(size: u32, badge: bool) -> Vec<u8> {
     icon::rgba(size, badge)
