@@ -4,6 +4,9 @@ import Foundation
 import UulanAppleCore
 import VideoToolbox
 
+// macOS 14.4 的 libswiftCoreMedia 未导出对应 Swift 全局符号，使用常量的稳定 CFString 值。
+private let sampleAttachmentNotSync = "NotSync" as CFString
+
 /// The VideoToolbox pieces VideoEncoder and RegionEncoder share: a hardware session set up for
 /// latency, rate changes without an IDR, and access units as Annex B.
 enum VTSession {
@@ -129,7 +132,7 @@ enum VTSession {
         guard let block = CMSampleBufferGetDataBuffer(sbuf) else { return nil }
         var isKey = true
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]],
-           let first = atts.first, let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+           let first = atts.first, let notSync = first[sampleAttachmentNotSync] as? Bool {
             isKey = !notSync
         }
         var out: [UInt8] = []

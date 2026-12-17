@@ -3,6 +3,12 @@ import CoreMedia
 import Foundation
 import VideoToolbox
 
+// macOS 14.4 的 libswiftCoreMedia 没有导出这两个 Swift 全局符号，直接引用系统常量会让
+// 应用在动态链接阶段退出。常量的 CFString 值自 macOS 10.7 起固定如下；直接使用值既保留
+// CMSampleBuffer 附件语义，也兼容尚未导出 Swift 符号的旧系统。
+private let sampleAttachmentDisplayImmediately = "DisplayImmediately" as CFString
+private let sampleAttachmentNotSync = "NotSync" as CFString
+
 /// A 128x128 HEVC Main 4:4:4 keyframe (flat grey, made with x265) to try the decoder on.
 private enum Hevc444Sample {
     static let vps: [UInt8] = [0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40]
@@ -176,10 +182,10 @@ public final class SampleBuilder {
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
            CFArrayGetCount(atts) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(atts, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+            CFDictionarySetValue(dict, Unmanaged.passUnretained(sampleAttachmentDisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
             if !f.key {
-                CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                CFDictionarySetValue(dict, Unmanaged.passUnretained(sampleAttachmentNotSync).toOpaque(),
                                      Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
             }
         }
