@@ -221,9 +221,10 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 
 ### 下载
 
-在 [Releases](https://github.com/jizizr/uulan/releases) 下载：
+在 [Releases](https://github.com/onpaik/uulan/releases) 下载：
 
-- `uulan-macos-arm64.pkg`：Apple 芯片的 Mac，macOS 14 以上，安装和**更新**都用它：先退出正在运行的
+- Mac 安装和更新按芯片选择安装包。Intel 使用 `uulan-macos-x86_64.pkg`（macOS 13 及以上），
+  Apple 芯片使用 `uulan-macos-arm64.pkg`（macOS 14 及以上）。安装时会先退出正在运行的
   uulan（远程会话会断开），装到「应用程序」，再自动打开（原来在菜单栏里跑着的，装好后照样回到菜单栏）。
   它没有 Apple 开发者签名，第一次打开会被拦，到「系统设置 → 隐私与安全性」里点「仍要打开」。
 
@@ -381,6 +382,14 @@ tools/package-mac-pkg.sh
 把 `dist/uulan.app` 包成安装包 `dist/uulan.pkg`（[installer/macos](installer/macos)：安装前退出正在运行的 uulan，
 安装后签名变了就清掉失效的屏幕录制 / 辅助功能授权，再把 uulan 打开）。有「Developer ID Installer」证书时用
 `UULAN_PKG_SIGN_ID` 给安装包签名。
+
+在 Apple 芯片的 Mac 上交叉编译 Intel 安装包可执行
+
+```bash
+rustup target add x86_64-apple-darwin
+tools/package-mac.sh --target x86_64-apple-darwin
+tools/package-mac-pkg.sh dist/uulan-macos-x86_64.pkg
+```
 
 ### Windows
 

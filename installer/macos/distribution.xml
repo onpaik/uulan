@@ -2,12 +2,12 @@
 <!-- uulan.pkg: tools/package-mac-pkg.sh fills in the version and the package id. -->
 <installer-gui-script minSpecVersion="2">
     <title>uulan</title>
-    <!-- macOS 14 or later, the startup disk's /Applications only. -->
+    <!-- Use the app's minimum OS, on the startup disk's /Applications only. -->
     <options customize="never" rootVolumeOnly="true" hostArchitectures="@ARCH@"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <volume-check>
         <allowed-os-versions>
-            <os-version min="14.0"/>
+            <os-version min="@MIN_OS@"/>
         </allowed-os-versions>
     </volume-check>
     <welcome file="welcome.html" mime-type="text/html"/>

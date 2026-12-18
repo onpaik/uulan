@@ -26,6 +26,12 @@ else
   BIN=$ROOT/target/release/uulan
 fi
 
+case "${TARGET:-$(uname -m)}" in
+  x86_64*) export MACOSX_DEPLOYMENT_TARGET=13.0 ;;
+  arm64|aarch64-apple-darwin) export MACOSX_DEPLOYMENT_TARGET=14.0 ;;
+  *) echo "Unsupported Mac target: $TARGET" >&2; exit 1 ;;
+esac
+
 if [[ $NO_BUILD -eq 0 ]]; then
   if [[ -n $TARGET ]]; then
     cargo build --release --target "$TARGET" -p uulan
@@ -34,6 +40,11 @@ if [[ $NO_BUILD -eq 0 ]]; then
   fi
 fi
 [[ -x $BIN ]] || { echo "no $BIN: build first"; exit 1; }
+min_os=$(xcrun vtool -show-build "$BIN" | awk '$1 == "minos" {print $2}')
+if [[ $min_os != $MACOSX_DEPLOYMENT_TARGET ]]; then
+  echo "Unexpected Mach-O minos: $min_os (expected $MACOSX_DEPLOYMENT_TARGET)" >&2
+  exit 1
+fi
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' client/Cargo.toml | head -1)
 build=$(date +%Y%m%d%H%M)
@@ -46,7 +57,7 @@ cp client/macos/AppIcon.icns $tmp/Contents/Resources/
 # 开机启动 (SMAppService.agent): starts the app in the menu bar at login.
 mkdir -p $tmp/Contents/Library/LaunchAgents
 cp client/macos/login.plist $tmp/Contents/Library/LaunchAgents/io.github.jizizr.uulan.login.plist
-sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" client/macos/Info.plist > $tmp/Contents/Info.plist
+sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" -e "s/@MIN_OS@/$min_os/" client/macos/Info.plist > $tmp/Contents/Info.plist
 printf 'APPL????' > $tmp/Contents/PkgInfo
 if [[ -n ${UULAN_BUNDLE_ID:-} ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $UULAN_BUNDLE_ID" $tmp/Contents/Info.plist

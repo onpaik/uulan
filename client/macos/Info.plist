@@ -24,7 +24,7 @@
 	<key>CFBundleVersion</key>
 	<string>@BUILD@</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>@MIN_OS@</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<!-- A menu-bar app: no Dock icon until a window opens (the app switches itself to a regular

@@ -6,7 +6,7 @@
 #   scripts/preinstall    quits every running uulan, notes the installed copy's signature
 #   scripts/postinstall   clears Screen Recording / Accessibility when the new build is signed
 #                         differently (they no longer apply but still show as on), starts uulan
-#   distribution.xml      Apple silicon, macOS 14+, /Applications; resources/: its pages
+#   distribution.xml      architecture and minimum OS from the app, /Applications
 #
 # $UULAN_PKG_SIGN_ID: a "Developer ID Installer" identity to sign the package with. Without one
 # it is unsigned, and a downloaded copy has to be allowed once in System Settings › Privacy &
@@ -19,6 +19,7 @@ OUT=${1:-$ROOT/dist/uulan.pkg}
 [[ -d $APP ]] || { echo "no $APP: run tools/package-mac.sh first"; exit 1 }
 
 plist=$APP/Contents/Info.plist
+min_os=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' $plist)
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' $plist)
 id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' $plist)
 
@@ -36,7 +37,8 @@ pkgbuild --root $work/root --component-plist $work/component.plist --identifier 
   --install-location /Applications --scripts $ROOT/installer/macos/scripts $work/pkgs/uulan-app.pkg >/dev/null
 arch=$(lipo -archs "$APP/Contents/MacOS/uulan" | tr ' ' ',')
 [[ -n $arch ]] || arch=arm64
-sed -e "s/@VERSION@/$version/g" -e "s/@PKGID@/$id.pkg/g" -e "s/@ARCH@/$arch/g" $ROOT/installer/macos/distribution.xml >$work/distribution.xml
+sed -e "s/@VERSION@/$version/g" -e "s/@PKGID@/$id.pkg/g" -e "s/@ARCH@/$arch/g" \
+  -e "s/@MIN_OS@/$min_os/g" $ROOT/installer/macos/distribution.xml >$work/distribution.xml
 sign=()
 [[ -n ${UULAN_PKG_SIGN_ID:-} ]] && sign=(--sign $UULAN_PKG_SIGN_ID)
 productbuild --distribution $work/distribution.xml --package-path $work/pkgs \

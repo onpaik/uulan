@@ -62,7 +62,8 @@ fn main() {
     println!("cargo:rustc-link-lib=static=UulanMac");
 
     // The Swift runtime: system copies in /usr/lib/swift, toolchain back-deploy libs next to them.
-    let swift_target = format!("{swift_arch}-apple-macosx14.0");
+    let min_os = if swift_arch == "x86_64" { "13.0" } else { "14.0" };
+    let swift_target = format!("{swift_arch}-apple-macosx{min_os}");
     let info = Command::new("swift")
         .args(["-target", &swift_target, "-print-target-info"])
         .output()
