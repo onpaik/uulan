@@ -16,6 +16,8 @@ pub struct SessionRequest {
     pub native: Option<(u32, u32)>,
     pub settings: Settings,
     pub hevc_available: bool,
+    /// Explicitly selected for this connection only. Never saved in Settings.
+    pub adb_forward: bool,
     /// Command-line overrides; cleared as soon as the user picks a preset in the session menu.
     pub size_override: Option<(u16, u16)>,
     pub bitrate_override: Option<u32>,
@@ -264,6 +266,7 @@ impl SessionRequest {
             p.bitrate_kbps = b;
         }
         p.screen = self.screen;
+        p.adb_forward = self.adb_forward;
         // Game mode moves the Mac pointer relatively; without a local cursor the user
         // would not see it, so draw it into the video.
         p.cursor_in_video |= game_mode;
@@ -415,6 +418,7 @@ mod tests {
             cursor_in_video: false,
             audio: false,
             clipboard: false,
+            adb_forward: false,
             display_id: 0,
             password: "123456".into(),
             swap_ctrl_cmd: false,

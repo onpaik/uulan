@@ -396,6 +396,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         cursor_in_video: flag("cursor_in_video"),
         audio: flag("audio"),
         clipboard: flag("clipboard"),
+        adb_forward: cfg!(target_os = "macos") && flag("adb_forward"),
         chroma_444: hevc && flag("chroma_444"),
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),

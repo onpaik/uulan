@@ -81,6 +81,7 @@ pub enum TrayCmd {
 }
 
 pub struct Running {
+    pub adb_forward: bool,
     pub ctl: SessionCtl,
     pub addr: String,
     pub port: u16,
@@ -596,7 +597,7 @@ impl AppState {
     }
 
     /// Connect button.
-    pub fn connect(&mut self, target: &str, password: &str, cx: &mut Context<Self>) {
+    pub fn connect(&mut self, target: &str, password: &str, adb_forward: bool, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -616,6 +617,7 @@ impl AppState {
             display_id: self.display_id,
             native,
             settings: self.cfg.settings.clone(),
+            adb_forward,
             hevc_available: self.hevc.unwrap_or(true),
             size_override: None,
             bitrate_override: None,
@@ -637,6 +639,7 @@ impl AppState {
         let (c2, run) = (ctl.clone(), self.platform.run_session.clone());
         let (addr, port, password) = (req.addr.clone(), req.port, req.password.clone());
         let loopback = self.loop_check(&req.addr);
+        let adb_forward = req.adb_forward;
         let spawned = std::thread::Builder::new().name("session".into()).spawn(move || {
             let end = match loopback.refuse(&req.addr, req.port) {
                 Some(why) => SessionEnd {
@@ -656,7 +659,7 @@ impl AppState {
                 self.cfg.save();
                 self.scanner.paused.store(true, Relaxed);
                 self.message = None;
-                self.running = Some(Running { ctl, addr, port, password, remember });
+                self.running = Some(Running { ctl, addr, port, password, remember, adb_forward });
             }
             Err(e) => self.set_message(true, format!("无法启动会话线程：{e}")),
         }

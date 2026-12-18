@@ -32,6 +32,7 @@ pub struct Params {
     pub cursor_in_video: bool,
     pub audio: bool,
     pub clipboard: bool,
+    pub adb_forward: bool,
     /// 0 = the host's main display.
     pub display_id: u32,
     pub password: String,
@@ -225,6 +226,8 @@ impl AudioQueue {
 /// Closes a connection on drop: stops the UDP thread and shuts the TCP socket so the
 /// host ends the session immediately.
 pub struct Closer {
+    // Also revoke ADB locally, even if shutdown doesn't wake a blocked control read.
+    adb: Arc<Mutex<Option<crate::adb::Viewer>>>,
     stop: Arc<AtomicBool>,
     tcp: TcpStream,
 }
@@ -232,6 +235,7 @@ pub struct Closer {
 impl Drop for Closer {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        self.adb.lock().unwrap().take();
         let _ = self.tcp.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -1050,7 +1054,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     stats.target_kbps.store(info.bitrate_kbps, Relaxed);
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
-    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()? };
+    let adb = Arc::new(Mutex::new(None));
+    let closer = Closer { adb: adb.clone(), stop: stop.clone(), tcp: tcp.try_clone()? };
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
     {
         let mut w = tcp.try_clone()?;
@@ -1094,6 +1099,14 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         let _ = ev_tx.send(ev);
     }
 
+    if p.adb_forward {
+        if info.caps & CAP_ADB_FORWARD != 0 {
+            *adb.lock().unwrap() = Some(crate::adb::Viewer::new(&info));
+            input.tcp_send(T_ADB_START, &[]);
+        } else {
+            let _ = ev_tx.send(Event::Notice("对方的 uulan 不支持 ADB 转发，请更新被控端".into()));
+        }
+    }
     let notices = ev_tx.clone();
     {
         let mut tcp = tcp;
@@ -1108,6 +1121,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                     return; // closed on purpose: no Disconnected event
                 }
                 match read_msg(&mut tcp) {
+                    Ok((ty @ (T_ADB_START | T_ADB_OPEN), body)) => {
+                        if let Some(adb) = adb.lock().unwrap().as_mut() {
+                            adb.dispatch(ty, &body, &ev_tx);
+                        }
+                    }
                     Ok((ty, body)) => {
                         if ty == T_STREAM_SIZE && body.len() >= 8 {
                             let mut r = Reader::new(&body);
@@ -1137,6 +1155,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                     Err(e) => break crate::session::connection_broke(&e),
                 }
             };
+            adb.lock().unwrap().take();
             if stop.swap(true, Relaxed) {
                 return;
             }
@@ -2373,6 +2392,7 @@ mod tests {
             cursor_in_video: false,
             audio: true,
             clipboard: true,
+            adb_forward: false,
             display_id: 0,
             password: "secret".into(),
             swap_ctrl_cmd: true,
@@ -2453,6 +2473,40 @@ mod tests {
         }
         drop(client);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn adb_requires_both_opt_in_and_host_support() {
+        for (enabled, supported) in [(true, false), (false, true)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                assert_eq!(read_msg(&mut s).unwrap().0, T_HELLO);
+                let mut ack = hello_ack_payload();
+                if supported {
+                    ack.extend_from_slice(&CAP_ADB_FORWARD.to_le_bytes());
+                }
+                write_msg(&mut s, T_HELLO_ACK, &ack).unwrap();
+                write_msg(&mut s, T_ADB_START, &[0]).unwrap();
+                write_msg(&mut s, T_ADB_OPEN, &[1; 32]).unwrap();
+                write_msg(&mut s, T_CHROMA, &[1]).unwrap();
+                // The viewer must not request forwarding or make a second connection.
+                assert!(read_msg(&mut s).is_err());
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err());
+            });
+            let mut p = test_params();
+            p.adb_forward = enabled;
+            let client = connect("127.0.0.1", port, &p).unwrap();
+            let next = || client.events.recv_timeout(Duration::from_secs(2)).unwrap();
+            if enabled {
+                assert!(matches!(next(), Event::Notice(s) if s.contains("不支持 ADB")));
+            }
+            assert!(matches!(next(), Event::Chroma(true)));
+            drop(client);
+            srv.join().unwrap();
+        }
     }
 
     #[test]

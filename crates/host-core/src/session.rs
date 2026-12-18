@@ -235,6 +235,7 @@ pub struct Session {
     udp: Arc<Udp>,
     platform: OnceLock<Arc<dyn HostSession>>,
     files: Mutex<Option<FileLink>>,
+    pub(crate) adb: Mutex<Option<crate::adb::Forwarder>>,
     files_cv: Condvar,
     /// Files copied here, for the viewer to paste.
     shelf: Arc<Shelf>,
@@ -310,6 +311,7 @@ impl Session {
             return;
         }
         self.link.stopped.store(true, Relaxed);
+        self.adb.lock().unwrap().take();
         if let Some(tx) = self.link.ctl.lock().unwrap().take() {
             let _ = tx.send(Cmd::Stop);
         }
@@ -458,6 +460,7 @@ impl Session {
                 }
             }
             T_REQUEST_KEYFRAME => self.link.request_keyframe(),
+            T_ADB_START if body.is_empty() => crate::adb::start(self),
             T_SMALL_PACKETS => {
                 let on = r.u8() == Some(1);
                 log(format!("viewer asked for {} video packets", if on { "small" } else { "full-size" }));
@@ -600,6 +603,22 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok((ty, body)) = read_msg(&mut rd) else { return };
     let _ = rd.set_read_timeout(None);
+    if ty == ADB_HELLO {
+        if body.len() == 20 {
+            let token = u32::from_le_bytes(body[..4].try_into().unwrap());
+            let ticket = body[4..].try_into().unwrap();
+            let pending = server
+                .current()
+                .filter(|s| s.ip == ip && s.token() == token && s.started.load(Relaxed) && !s.stopped.load(Relaxed))
+                .and_then(|s| s.adb.lock().unwrap().as_mut()?.take(&ticket));
+            if let Some(pending) = pending {
+                if let Err(e) = pending.connect(stream) {
+                    log(format!("ADB connection from {ip}: {e}"));
+                }
+            }
+        }
+        return;
+    }
     if ty == FILE_HELLO {
         return files_connect(&server, stream, ip, &body);
     }
@@ -648,6 +667,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         udp: server.udp.clone(),
         platform: OnceLock::new(),
         files: Mutex::new(None),
+        adb: Mutex::new(None),
         files_cv: Condvar::new(),
         shelf: Arc::new(Shelf::default()),
         file_clip_bidir: AtomicBool::new(granted & F_FILE_CLIP_BIDIR != 0),
@@ -765,7 +785,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         displays: platform.displays(),
         name: host.name(),
         os: host.os(),
-        caps: host.caps(),
+        caps: host.caps() | CAP_ADB_FORWARD,
         stream: hello.stream.map(|_| if info.regions { stream } else { 0 }),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);

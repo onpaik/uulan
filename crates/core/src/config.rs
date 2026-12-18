@@ -389,6 +389,7 @@ impl Settings {
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
+            adb_forward: false,
             display_id,
             password: password.to_string(),
             swap_ctrl_cmd: self.swap_ctrl_cmd,

@@ -75,6 +75,7 @@ usage: uulan                      open the main window
                       virtual one this size
   --no-audio          don't stream the Mac's sound
   --no-clipboard      don't sync the clipboard
+  --adb-forward       share local ADB (5037) with the host on 127.0.0.1:15037 for this session
   --cursor-in-video   draw the Mac cursor into the video instead of locally
   --no-swap-ctrl-cmd  send Ctrl as Control (default: Ctrl<->Win swapped so
                       Ctrl+C/V on Windows is Cmd+C/V on the Mac)
@@ -124,6 +125,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut screen = None;
     let (mut w, mut h) = (None, None);
     let mut bitrate = None;
+    let mut adb_forward = false;
     let mut headless = !cfg!(any(windows, target_os = "macos"));
     let mut dump = None;
     let mut seconds = None;
@@ -188,6 +190,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             }
             "--no-audio" => s.audio = false,
             "--no-clipboard" => s.clipboard = false,
+            "--adb-forward" => adb_forward = true,
             "--cursor-in-video" => s.cursor_in_video = true,
             "--no-swap-ctrl-cmd" => s.swap_ctrl_cmd = false,
             "--fullscreen" => s.fullscreen = true,
@@ -233,6 +236,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             display_id: display.or(saved.map(|h| h.display_id)).unwrap_or(0),
             native: None,
             settings: s,
+            adb_forward,
             hevc_available: hevc_available(),
             size_override,
             bitrate_override: bitrate,

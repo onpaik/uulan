@@ -60,6 +60,7 @@ public struct ViewerParams: Equatable, Sendable {
     public var hevc: Bool
     public var audio: Bool
     public var clipboard: Bool
+    public var adbForward = false
     public var chroma444: Bool
     /// 0 = the host's main display.
     public var displayId: UInt32
@@ -117,6 +118,7 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.hevc == rhs.hevc &&
             lhs.audio == rhs.audio &&
             lhs.clipboard == rhs.clipboard &&
+            lhs.adbForward == rhs.adbForward &&
             lhs.chroma444 == rhs.chroma444 &&
             lhs.displayId == rhs.displayId &&
             lhs.cursorInVideo == rhs.cursorInVideo &&
@@ -566,6 +568,7 @@ public final class ViewerSession {
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
             "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
+            "adb_forward": p.adbForward,
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
         if let v = p.viewport, v.width > 0, v.height > 0 {

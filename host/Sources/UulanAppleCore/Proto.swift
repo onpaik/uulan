@@ -72,6 +72,11 @@ public enum P {
     public static let chroma: UInt8 = 0x26
     /// Client -> host: u8 1 = video in small packets (smallPayload) from the next frame on.
     public static let smallPackets: UInt8 = 0x27
+    // ADB forwarding is handled in Rust.
+    public static let capAdbForward: UInt32 = 1 << 11
+    public static let adbStart: UInt8 = 0x28
+    public static let adbOpen: UInt8 = 0x29
+    public static let adbHello: UInt8 = 0x2A
     /// First message of a file connection (u32 session token) instead of `hello`. The rest of
     /// that connection is handled in Rust (crates/core/src/files.rs). Reply: u8 0 ok,
     /// 1 no such session, 2 file transfer not available in this host.

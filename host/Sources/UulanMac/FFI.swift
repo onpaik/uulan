@@ -282,6 +282,7 @@ private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
     p.hevc = bool("hevc", false)
     p.audio = bool("audio", true)
     p.clipboard = bool("clipboard", true)
+    p.adbForward = bool("adb_forward", false)
     p.chroma444 = bool("chroma_444", false)
     p.displayId = UInt32(clamping: int("display_id", 0))
     p.cursorInVideo = bool("cursor_in_video", false)

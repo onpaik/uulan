@@ -330,6 +330,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "chroma_444": p.hevc && p.chroma_444 && hevc_444_available(),
         "audio": p.audio,
         "clipboard": p.clipboard,
+        "adb_forward": p.adb_forward,
         "display_id": p.display_id,
         "cursor_in_video": p.cursor_in_video,
         "swap_ctrl_cmd": req.settings.swap_ctrl_cmd,

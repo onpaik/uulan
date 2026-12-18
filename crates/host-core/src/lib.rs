@@ -15,6 +15,7 @@
 //! - [`server`]: listening, discovery, one session at a time.
 //! - [`telemetry_log`]: the JSONL log of every interval and change (for tuning and the self-test).
 
+mod adb;
 pub mod adapt;
 pub mod hello;
 pub mod platform;

@@ -78,6 +78,12 @@ pub const T_CHROMA: u8 = 0x26;
 /// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
 /// ignore it.
 pub const T_SMALL_PACKETS: u8 = 0x27;
+/// Viewer requests a session-local ADB listener. Host replies with u8 status (0 = ready).
+pub const T_ADB_START: u8 = 0x28;
+/// Host requests a dedicated connection: 16-byte ticket and 16-byte host proof.
+pub const T_ADB_OPEN: u8 = 0x29;
+/// First frame on that connection: session token and ticket. Host replies with its proof.
+pub const ADB_HELLO: u8 = 0x2A;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 
@@ -243,6 +249,7 @@ pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
 pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
 /// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
 pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
+pub const CAP_ADB_FORWARD: u32 = 1 << 11;
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {

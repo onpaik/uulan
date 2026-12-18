@@ -196,6 +196,7 @@ fn params(password: &str) -> Params {
         cursor_in_video: true,
         audio: false,
         clipboard: true,
+        adb_forward: false,
         display_id: 0,
         password: password.into(),
         swap_ctrl_cmd: false,
@@ -234,7 +235,7 @@ fn viewer_and_engine_over_loopback() {
     let client = net::connect("127.0.0.1", server.port(), &params("pw")).unwrap();
     assert_eq!((client.info.width, client.info.height), NATIVE);
     assert_eq!(client.info.host_os, OS_MAC);
-    assert_eq!(client.info.caps, CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE);
+    assert_eq!(client.info.caps, CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE | CAP_ADB_FORWARD);
     assert!(client.info.telemetry && client.info.clipboard);
     client.signal_video_ready();
 
@@ -320,4 +321,128 @@ fn viewer_and_engine_over_loopback() {
     assert!(events.iter().any(|e| e == "interval"), "{events:?}");
     assert!(events.iter().any(|e| e == "stream_resize"), "{events:?}");
     let _ = std::fs::remove_file(&tlog);
+}
+
+/// Run explicitly on an idle machine. Never borrow or stop a developer's existing adb server.
+/// Set UULAN_TEST_ADB to the adb executable to also test the real CLI against the fixture.
+#[test]
+#[ignore = "requires exclusive use of loopback ports 5037 and 15037"]
+fn adb_forwarding() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use uulan_core::adb::HOST_PORT;
+
+    let forwarded = ("127.0.0.1", HOST_PORT);
+    let mock = TcpListener::bind("127.0.0.1:5037").unwrap();
+    mock.set_nonblocking(true).unwrap();
+    let accept = || {
+        let mut stream = None;
+        wait_for("forwarded ADB request", || {
+            stream = mock.accept().ok();
+            stream.is_some()
+        });
+        let s = stream.unwrap().0;
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s
+    };
+    let host = Arc::new(FakeHost { seen: Default::default() });
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(host, opts).unwrap();
+    let connect = |enabled| {
+        let mut p = params("pw");
+        p.adb_forward = enabled;
+        let c = net::connect("127.0.0.1", server.port(), &p).unwrap();
+        c.signal_video_ready();
+        c
+    };
+    let notice = |c: &net::Client, text: &str| {
+        wait_for(text, || c.events.try_iter().any(|e| matches!(e, Event::Notice(n) if n.contains(text))));
+    };
+
+    // Disabled by default. A bind failure must leave the desktop usable.
+    let disabled = connect(false);
+    let occupied = TcpListener::bind(forwarded).unwrap();
+    let busy = connect(true);
+    notice(&busy, "转发失败");
+    busy.frames.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop((disabled, occupied, busy));
+
+    let viewer = connect(true);
+    notice(&viewer, "转发已开启");
+    // Knowing the public session token alone isn't enough to claim a data connection.
+    let mut rogue = TcpStream::connect(viewer.info.addr).unwrap();
+    rogue.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut hello = viewer.info.token.to_le_bytes().to_vec();
+    hello.extend_from_slice(&[0; 16]);
+    net::write_msg(&mut rogue, ADB_HELLO, &hello).unwrap();
+    assert_eq!(rogue.read(&mut [0]).unwrap(), 0);
+
+    // Keep one stream idle while the other transfers binary data and half-closes.
+    let mut idle = TcpStream::connect(forwarded).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut idle_server = accept();
+    let mut client = TcpStream::connect(forwarded).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut adb = accept();
+    client.write_all(b"000chost:devices").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut request = Vec::new();
+    adb.read_to_end(&mut request).unwrap();
+    assert_eq!(request, b"000chost:devices");
+    let data: Vec<_> = (0..2_000_000).map(|i| i as u8).collect();
+    let output = data.clone();
+    let sender = std::thread::spawn(move || adb.write_all(&output).unwrap());
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).unwrap();
+    sender.join().unwrap();
+    assert_eq!(received, data);
+
+    for via_env in [false, true] {
+        let Some(tool) = std::env::var_os("UULAN_TEST_ADB") else { break };
+        let cli = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new(tool);
+            if via_env {
+                cmd.env("ADB_SERVER_SOCKET", format!("tcp:127.0.0.1:{HOST_PORT}"));
+            } else {
+                cmd.args(["-H", "127.0.0.1", "-P", &HOST_PORT.to_string()]);
+            }
+            cmd.args(["devices", "-l"]).output().unwrap()
+        });
+        for _ in 0..4 {
+            let mut s = accept();
+            let mut len = [0; 4];
+            s.read_exact(&mut len).unwrap();
+            let mut body = vec![0; usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap()];
+            s.read_exact(&mut body).unwrap();
+            let response = match body.as_slice() {
+                b"host:version" => "0029",
+                b"host:devices-l" => "TEST1234               device product:test model:Test transport_id:1\n",
+                _ => panic!("unexpected adb request: {body:?}"),
+            };
+            write!(s, "OKAY{:04x}{response}", response.len()).unwrap();
+            if body == b"host:devices-l" {
+                break;
+            }
+        }
+        let out = cli.join().unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("TEST1234"), "{out:?}");
+    }
+
+    // Replacement closes both ends of an idle stream and releases the listener synchronously.
+    let replacement = connect(false);
+    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+    assert_eq!(idle_server.read(&mut [0]).unwrap(), 0);
+    assert!(TcpListener::bind(forwarded).is_ok());
+    drop((replacement, viewer));
+    let last = connect(true);
+    notice(&last, "转发已开启");
+    drop(mock);
+    let missing = TcpStream::connect(forwarded).unwrap();
+    notice(&last, "adb start-server");
+    drop(missing);
+    last.frames.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(last);
+    wait_for("ADB listener shutdown", || TcpListener::bind(forwarded).is_ok());
 }

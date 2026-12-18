@@ -323,6 +323,27 @@ Windows 被控端也一样：装了系统服务的电脑一块显示器都没有
 Windows 控制 Mac 时默认 Ctrl 和 Win 互换，按 Windows 的习惯直接用：Ctrl → ⌘，Win → ⌃，Alt → ⌥。
 会话窗口在前台时，Win 键、Alt+Tab 也会发给对方；Ctrl+Alt+Del 例外，用菜单里的「强制退出应用」。
 
+### 让被控端使用控制端的安卓设备
+
+两台电脑都使用支持 ADB 转发的桌面版 uulan，并安装 Android SDK Platform Tools。建议两端使用相同版本。
+
+1. 在**控制端**用 USB 连接手机，打开 USB 调试并在手机上允许调试。运行 `adb devices -l`，确认设备状态是 `device`。这一步会启动本机 ADB Server（127.0.0.1:5037）。
+2. 在 uulan「设备」页选择可信的被控端，勾选「ADB 转发」再连接。命令行连接可加 `--adb-forward`。每次新会话都需要单独开启。
+3. 在**被控端**（例如 Mac mini）运行以下命令。第一条只查转发端口。设置环境变量后，在同一个终端启动的 adb 和使用它的程序（例如 auto-df）可以直接访问控制端的设备。
+
+```bash
+adb -H 127.0.0.1 -P 15037 devices -l
+export ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+adb devices -l
+adb exec-out screencap -p > screen.png
+# 在这个终端里启动 auto-df。用完后恢复默认 ADB 地址
+unset ADB_SERVER_SOCKET
+```
+
+- 多台设备时用 `adb -s 序列号 …`。不读取环境变量的工具需要显式指定 ADB **服务器**地址和端口。这里不使用 `adb connect`。依赖 `adb forward` 在本机另开端口的工具要注意，这些端口开在控制端。
+- 若控制端的 ADB 服务停止，在控制端运行 `adb start-server` 后重试。如果被控端 15037 已被占用，转发会失败，桌面会话仍可继续。检查端口后重新连接。
+- **只对可信电脑和网络开启**。会话期间，被控端本地的其他程序也能访问控制端 ADB Server 的全部设备和管理功能。传输沿用 uulan 的明文 TCP。断开或被其他会话替换时自动停止转发，不改动两端默认的 ADB 端口。
+
 ### 命令行
 
 带参数运行就不开主窗口，直接连接：

@@ -69,6 +69,7 @@ pub struct MainView {
     state: Entity<AppState>,
     addr: Entity<InputState>,
     password: Entity<InputState>,
+    adb_target: Option<(String, u16)>,
     custom_mbps: Entity<InputState>,
     resolution: Entity<SelectState<Choices>>,
     codec: Entity<SelectState<Choices>>,
@@ -234,6 +235,7 @@ impl MainView {
             state,
             addr,
             password,
+            adb_target: None,
             custom_mbps,
             resolution,
             codec,
@@ -317,6 +319,9 @@ impl MainView {
     /// Rebuilds the display choices for the device in the address field.
     fn target_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.target(cx);
+        if self.adb_target != target {
+            self.adb_target = None;
+        }
         let s = self.state.read(cx);
         let displays: Vec<DisplayInfo> =
             target.as_ref().and_then(|(a, p)| s.found_for(a, *p)).map(|f| f.displays.clone()).unwrap_or_default();
@@ -409,7 +414,11 @@ impl MainView {
         let target = self.addr.read(cx).value().to_string();
         let pw = self.password.read(cx).value().to_string();
         self.state.update(cx, |s, cx| {
-            s.connect(&target, &pw, cx);
+            let adb_forward = self.adb_target.is_some() && self.adb_target == parse_target(&target);
+            s.connect(&target, &pw, adb_forward, cx);
+            if s.running.is_some() {
+                self.adb_target = None;
+            }
             cx.notify();
         });
     }
@@ -683,6 +692,7 @@ impl MainView {
         let hevc_ok = s.hevc;
         let native = s.native_size(self.target(cx).as_ref());
         let remember = s.remember;
+        let adb_forward = s.running.as_ref().map_or(self.adb_target.is_some(), |r| r.adb_forward);
 
         let size = settings.resolution.estimate(native);
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
@@ -834,6 +844,18 @@ impl MainView {
                         ))
                     })
                     .child(form_row("编码", Select::new(&self.codec).disabled(busy).w(field_w), &theme))
+                    .child(form_row(
+                        "ADB 转发",
+                        Checkbox::new("adb-forward")
+                            .label("仅本次允许对方通过 15037 控制本机的 ADB 设备")
+                            .checked(adb_forward)
+                            .disabled(busy || self.target(cx).is_none())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.adb_target = if *checked { this.target(cx) } else { None };
+                                cx.notify();
+                            })),
+                        &theme,
+                    ))
                     .children(hints.into_iter().map(|h| div().text_sm().text_color(theme.warning).child(h))),
             )
             .child(
