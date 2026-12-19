@@ -31,3 +31,5 @@ e51fdf6 fix(desktop): 被控 Mac 的画面缩小后，控制端的鼠标指针�
 ede3425 feat(windows): Windows 控制端可选「HEVC 局部更新」，被控端只发变化的区域，4K 高帧率更流畅（@EdwinHu-OvO，#22）
 752e984 feat(mac): Mac 被控端支持 HEVC 局部更新，只编码变化的区域，M4 上 4K 可达 110 帧以上（@EdwinHu-OvO，#22）
 f7b592d perf(desktop): 局部更新认得出重复文字的移动，代码、表格、网页滚动不再整片重发
+0397200 feat(adb): 被控电脑可通过当前远程会话调试接在控制端的 Android 设备。两端升级后，在控制端连接前勾选「ADB 转发」或加上 `--adb-forward`，在被控端运行 `adb -H 127.0.0.1 -P 15037 devices -l` 查看设备。仅对可信电脑开启，每次连接需重新授权，断开后自动关闭转发。
+cc89c0b fix(mac): Intel Mac 最低支持 macOS 13，Apple 芯片机型仍需 macOS 14 或更高版本。
