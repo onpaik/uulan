@@ -843,17 +843,6 @@ fun SessionControlSidebar(
                         SmallTitle(text = "画质与重连")
                         Card(modifier = Modifier.fillMaxWidth()) {
                             WindowDropdownPreference(
-                                title = "分辨率",
-                                items = Resolution.entries.map { it.label },
-                                selectedIndex = Resolution.entries.indexOf(settings.resolution).coerceAtLeast(0),
-                                onSelectedIndexChange = { idx ->
-                                    val next = Resolution.entries[idx]
-                                    if (next != settings.resolution) {
-                                        engine.reconnectWith(newSettings = settings.copy(resolution = next))
-                                    }
-                                },
-                            )
-                            WindowDropdownPreference(
                                 title = "帧率",
                                 items = FPS_CHOICES.map { "$it fps" },
                                 selectedIndex = FPS_CHOICES.indexOf(settings.fps).coerceAtLeast(0),
@@ -866,8 +855,8 @@ fun SessionControlSidebar(
                             )
                             WindowDropdownPreference(
                                 title = "画质",
-                                items = Quality.entries.map { q ->
-                                    if (q == Quality.Custom) "自定义 (${settings.customMbps} Mbit/s)" else q.label
+                                items = session.info.displays.find { it.id == session.info.displayId }.let { d ->
+                                    Quality.entries.map { settings.qualityLabel(it, d?.width ?: 0, d?.height ?: 0) }
                                 },
                                 selectedIndex = Quality.entries.indexOf(settings.quality).coerceAtLeast(0),
                                 onSelectedIndexChange = { idx ->
@@ -935,6 +924,17 @@ fun SessionControlSidebar(
                                     engine.reconnectWith(newSettings = settings.copy(cursorInVideo = on))
                                 },
                             )
+                            WindowDropdownPreference(
+                                title = "传输分辨率上限",
+                                items = Resolution.entries.map { it.label },
+                                selectedIndex = Resolution.entries.indexOf(settings.maxResolution).coerceAtLeast(0),
+                                onSelectedIndexChange = { idx ->
+                                    val next = Resolution.entries[idx]
+                                    if (next != settings.maxResolution) {
+                                        engine.reconnectWith(newSettings = settings.copy(maxResolution = next))
+                                    }
+                                },
+                            )
                         }
 
                         SmallTitle(text = "高级与状态")
@@ -973,15 +973,16 @@ fun SessionControlSidebar(
                                     onCheckedChange = { engine.toggleDisplaysOff() },
                                 )
                             }
-                            if (session.info.can(UulanNative.CAP_SUPER_SCREEN) && engine.superScreenLabels.isNotEmpty()) {
+                            val superScreens = engine.superScreens(session.info.hostOs)
+                            if (session.info.can(UulanNative.CAP_SUPER_SCREEN) && superScreens.isNotEmpty()) {
                                 WindowDropdownPreference(
                                     title = "超级屏",
-                                    items = listOf("关闭") + engine.superScreenLabels,
-                                    selectedIndex = session.superScreen + 1,
+                                    items = listOf("关闭") + superScreens.map { it.value },
+                                    selectedIndex = superScreens.indexOfFirst { it.index == session.superScreen } + 1,
                                     onSelectedIndexChange = { idx ->
                                         when {
                                             idx == 0 && session.superScreen >= 0 -> engine.pickSuperScreen(session.superScreen)
-                                            idx > 0 && idx - 1 != session.superScreen -> engine.pickSuperScreen(idx - 1)
+                                            idx > 0 && superScreens[idx - 1].index != session.superScreen -> engine.pickSuperScreen(superScreens[idx - 1].index)
                                         }
                                     },
                                 )

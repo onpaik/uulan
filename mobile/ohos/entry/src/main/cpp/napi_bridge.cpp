@@ -290,7 +290,7 @@ public:
     void sendMouseButton(uint8_t button, bool down, uint16_t x, uint16_t y, bool here) {
         withNet(uulan_net_mouse_button, button, down, x, y, here);
     }
-    void sendScroll(int16_t dx, int16_t dy) { withNet(uulan_net_scroll, dx, dy); }
+    void sendScroll(int16_t dx, int16_t dy, bool precise) { withNet(uulan_net_scroll, dx, dy, precise ? 1 : 0); }
     void sendKey(uint16_t scancode, bool down) { withNet(uulan_net_key, scancode, down); }
     void sendClipboard(const std::string &text) { withNet(uulan_net_clipboard, text.c_str()); }
     void releaseAll() { withNet(uulan_net_release_all); }
@@ -851,13 +851,14 @@ napi_value napiSendMouseButton(napi_env env, napi_callback_info info) {
 }
 
 napi_value napiSendScroll(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2]{};
+    size_t argc = 3;
+    napi_value args[3]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc >= 2) {
         int64_t dx = getIntArg(env, args[0], 0);
         int64_t dy = getIntArg(env, args[1], 0);
-        SessionManager::instance().sendScroll(static_cast<int16_t>(dx), static_cast<int16_t>(dy));
+        const bool precise = argc >= 3 && getBoolArg(env, args[2]);
+        SessionManager::instance().sendScroll(static_cast<int16_t>(dx), static_cast<int16_t>(dy), precise);
     }
     return makeUndefined(env);
 }

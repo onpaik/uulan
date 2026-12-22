@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use crate::config::Settings;
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
 use crate::session::{bye_message, SessionCtl, SessionRequest};
+use uulan_core::proto::ScrollKind;
 use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
@@ -601,6 +602,15 @@ impl Drop for Handle {
     }
 }
 
+/// A precision touchpad, or a wheel some tool smooths, sends anything but whole notches.
+fn scroll_kind(delta: i16) -> ScrollKind {
+    if delta % 120 != 0 {
+        ScrollKind::Fingers
+    } else {
+        ScrollKind::Wheel
+    }
+}
+
 fn lo(l: LPARAM) -> i32 {
     (l.0 & 0xFFFF) as i16 as i32
 }
@@ -708,6 +718,8 @@ impl Ui {
             video: (info.width, info.height),
             hevc: info.hevc,
             regions: info.regions,
+            chroma_444: info.chroma_444,
+            dual_atlas: info.dual_atlas,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -726,6 +738,7 @@ impl Ui {
         {
             let mut r = self.req.borrow_mut();
             r.display_id = info.display_id;
+            r.host_os = Some(info.host_os);
             if let Some(d) = info.display() {
                 r.native = Some((d.width as u32, d.height as u32));
             }
@@ -772,20 +785,14 @@ impl Ui {
     fn start_connect(&self, tries: u32) {
         let req = self.req.borrow().clone();
         let mut params = req.params(self.game.get());
-        if params.chroma_444 && (self.no_444.get() || !super::decoder::hevc_444_available()) {
+        // (Region updates need no 4:4:4 decoder.)
+        if params.chroma_444 && (self.no_444.get() || !params.regions && !super::decoder::hevc_444_available()) {
             params.chroma_444 = false;
             super::log_crumb(&format!(
                 "4:4:4 not requested: {} ({})",
                 if self.no_444.get() { "failed earlier in this window" } else { "this GPU can't" },
                 super::d3d11va::describe_444()
             ));
-        }
-        if params.chroma_444 && req.hevc_available && req.settings.codec != crate::config::CodecPref::H264 {
-            params.hevc = true;
-        }
-        if !params.hevc {
-            params.chroma_444 = false;
-        params.regions = false;
         }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
@@ -809,7 +816,7 @@ impl Ui {
                 if shared.quit.load(Relaxed) {
                     break;
                 }
-                match crate::net::connect(&req.addr, req.port, &params) {
+                match super::connect(&req.addr, req.port, &params) {
                     Ok(c) => {
                         result = Ok(c);
                         break;
@@ -880,12 +887,13 @@ impl Ui {
                     r.size_override = good.size_override;
                     r.bitrate_override = good.bitrate_override;
                     let (g, s) = (&good.settings, &mut r.settings);
-                    s.resolution = g.resolution;
+                    s.max_resolution = g.max_resolution;
                     s.fps = g.fps;
                     s.quality = g.quality;
                     s.custom_mbps = g.custom_mbps;
                     s.codec = g.codec;
                     s.chroma_444 = g.chroma_444;
+                    s.regions = g.regions;
                     s.audio = g.audio;
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;
@@ -972,15 +980,15 @@ impl Ui {
                         self.clear_notice();
                     }
                 }
-                Event::Privacy(state) => {
+                Event::Privacy(state, why) => {
                     let mut p = self.privacy.get();
-                    let (note, resend) = p.on_state(state);
+                    let (note, resend) = p.on_state(state, &why);
                     self.privacy.set(p);
                     if let (Some(mode), Some(i)) = (resend, self.input()) {
                         i.privacy(mode, p.screen);
                     }
                     if let Some(n) = note {
-                        self.set_notice(n);
+                        self.set_notice(&n);
                     }
                 }
                 Event::Notice(text) => self.set_notice(&text),
@@ -1666,12 +1674,7 @@ impl Ui {
         let Some(c) = conn.as_ref() else { return };
         let s = c.stats.take();
         let i = &c.info;
-        let codec = match (i.hevc, i.chroma_444) {
-            (true, true) => "HEVC 4:4:4",
-            (true, false) => "HEVC",
-            (false, true) => "H.264 4:4:4",
-            (false, false) => "H.264",
-        };
+        let codec = session_ui::codec_name(i.hevc, i.chroma_444, i.regions);
         let ss = self.shared.stream_size.load(Relaxed);
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;
@@ -2289,6 +2292,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(i) = ui.input() {
                     i.set_visible(!minimized);
                 }
+                // A size from right before it was minimized, or a connection since, went unreported.
+                SetTimer(hwnd, 3, 400, None);
             }
             if !minimized {
                 ui.layout();
@@ -2362,7 +2367,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEWHEEL => {
             if ui.cursor_inside() {
                 if let Some(i) = ui.input() {
-                    i.scroll(0, ((wparam.0 >> 16) & 0xFFFF) as u16 as i16);
+                    let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                    i.scroll(0, d, scroll_kind(d));
                 }
             }
             LRESULT(0)
@@ -2370,7 +2376,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEHWHEEL => {
             if ui.cursor_inside() {
                 if let Some(i) = ui.input() {
-                    i.scroll(((wparam.0 >> 16) & 0xFFFF) as u16 as i16, 0);
+                    let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                    i.scroll(d, 0, scroll_kind(d));
                 }
             }
             LRESULT(0)

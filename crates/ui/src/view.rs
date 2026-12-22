@@ -111,7 +111,7 @@ fn res_choices() -> Choices {
 fn codec_label(c: CodecPref, hevc: Option<bool>) -> String {
     match (c, hevc) {
         (CodecPref::Hevc, Some(false)) => "HEVC (H.265)（这台电脑不能解码）".into(),
-        (CodecPref::Auto, _) => "自动（4K 用 HEVC，其余 H.264）".into(),
+        (CodecPref::Auto, _) => "自动（优先 HEVC）".into(),
         _ => c.label().into(),
     }
 }
@@ -134,7 +134,7 @@ impl MainView {
         let settings = s.cfg.settings.clone();
         let hevc = s.hevc;
         let seen_display_id = s.display_id;
-        let res_ix = Resolution::ALL.iter().position(|r| *r == settings.resolution).unwrap_or(0);
+        let res_ix = Resolution::ALL.iter().position(|r| *r == settings.max_resolution).unwrap_or(0);
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
 
@@ -201,7 +201,7 @@ impl MainView {
             if let Some(&r) = ix.and_then(|i| Resolution::ALL.get(i)) {
                 this.seen_resolution = r;
                 this.state.update(cx, |s, cx| {
-                    s.cfg.settings.resolution = r;
+                    s.cfg.settings.max_resolution = r;
                     s.save();
                     cx.notify();
                 });
@@ -249,7 +249,7 @@ impl MainView {
             privacy_img_note: None,
             save_dir_error: None,
             seen_hevc: hevc,
-            seen_resolution: settings.resolution,
+            seen_resolution: settings.max_resolution,
             seen_codec: settings.codec,
             seen_display_id,
             host_pw_error: None,
@@ -366,7 +366,7 @@ impl MainView {
         let connected = s.running.as_ref().is_some_and(|r| r.connected());
         let hide = s.cfg.ui.hide_during_session;
         let hevc = s.hevc;
-        let res = s.cfg.settings.resolution;
+        let res = s.cfg.settings.max_resolution;
         let codec_pref = s.cfg.settings.codec;
         if let Some((a, p)) = auto {
             self.pick(&a, p, window, cx);
@@ -458,12 +458,18 @@ impl MainView {
                         .child(div().text_color(theme.muted_foreground).child(page_name(s.page))),
                 )
                 .child(
-                    Button::new("appearance")
-                        .icon(icon)
-                        .ghost()
-                        .xsmall()
-                        .tooltip(format!("外观：{}（点击换成{}）", a.label(), next.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(next, cx))),
+                    // The title bar's middle is the window's drag area; on Windows GPUI reports it
+                    // as the caption, so a press there enters the system's move loop, which eats
+                    // the release and the button never gets its click. Occluding the drag area
+                    // here makes the button ordinary client area.
+                    div().occlude().child(
+                        Button::new("appearance")
+                            .icon(icon)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(format!("外观：{}（点击换成{}）", a.label(), next.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(next, cx))),
+                    ),
                 ),
         )
     }
@@ -688,15 +694,18 @@ impl MainView {
         let s = self.state.read(cx);
         let theme = cx.theme().clone();
         let busy = s.running.is_some();
-        let settings = s.cfg.settings.clone();
+        let target = self.target(cx);
+        let os = target.as_ref().and_then(|(a, p)| s.found_for(a, *p)).map(|f| f.os);
+        let settings = s.cfg.settings.for_host(os);
         let hevc_ok = s.hevc;
-        let native = s.native_size(self.target(cx).as_ref());
+        let native = s.native_size(target.as_ref());
         let remember = s.remember;
         let adb_forward = s.running.as_ref().map_or(self.adb_target.is_some(), |r| r.adb_forward);
 
-        let size = settings.resolution.estimate(native);
+        let size = settings.max_resolution.estimate(native);
+        let limited = native.is_some_and(|n| n != size);
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
-        let chroma_444 = hevc && settings.chroma_444;
+        let chroma_444 = settings.chroma_444_with(hevc);
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
         if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
@@ -705,9 +714,10 @@ impl MainView {
         if hevc && hevc_ok == Some(false) {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
         }
-        if settings.chroma_444 && settings.codec == CodecPref::H264 {
+        // (Region updates bring 4:4:4 in either codec.)
+        if settings.chroma_444 && !chroma_444 && settings.codec == CodecPref::H264 {
             hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
-        } else if settings.chroma_444 && hevc_ok == Some(false) {
+        } else if settings.chroma_444 && !chroma_444 {
             hints.push("这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。");
         }
         if kbps > 150_000 {
@@ -751,6 +761,9 @@ impl MainView {
             }),
         );
 
+        // The segments are too narrow for it: what the chosen one takes.
+        let quality_hint = format!("{}：只影响压缩程度，不改变画面大小", settings.quality_label(settings.quality, native));
+
         let action: AnyElement = match &s.running {
             None => Button::new("connect")
                 .primary()
@@ -771,18 +784,23 @@ impl MainView {
             None => div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(format!(
-                    "预计 {}×{} @ {} fps  ·  {}  ·  约 {:.0} Mbit/s",
-                    size.0,
-                    size.1,
-                    settings.fps,
-                    match (hevc, chroma_444) {
-                        (true, true) => "HEVC 4:4:4",
-                        (true, false) => "HEVC",
-                        (false, _) => "H.264",
-                    },
-                    kbps as f64 / 1000.0
-                ))
+                .child(match native {
+                    Some(_) => format!(
+                        "预计 {}×{}{} @ {} fps  ·  {}  ·  约 {:.0} Mbit/s",
+                        size.0,
+                        size.1,
+                        if limited { "（「设置」里限制了传输分辨率）" } else { "" },
+                        settings.fps,
+                        match (hevc, chroma_444) {
+                            (true, true) => "HEVC 4:4:4",
+                            (true, false) => "HEVC",
+                            (false, _) => "H.264",
+                        },
+                        kbps as f64 / 1000.0
+                    ),
+                    None if settings.max_resolution == Resolution::Native => format!("按对方屏幕的原尺寸 @ {} fps", settings.fps),
+                    None => format!("{} @ {} fps", settings.max_resolution.label(), settings.fps),
+                })
                 .into_any_element(),
         };
         let status = s.running.as_ref().and_then(|r| {
@@ -830,9 +848,9 @@ impl MainView {
                         &theme,
                     ))
                     .when(show_display, |d| d.child(form_row("显示器", Select::new(&self.display).disabled(busy).w(field_w), &theme)))
-                    .child(form_row("分辨率", Select::new(&self.resolution).disabled(busy).w(field_w), &theme))
                     .child(form_row("帧率", fps_group, &theme))
                     .child(form_row("画质", quality_group, &theme))
+                    .child(form_row("", div().flex_1().min_w(px(0.)).text_sm().text_color(theme.muted_foreground).child(quality_hint), &theme))
                     .when(settings.quality == Quality::Custom, |d| {
                         d.child(form_row(
                             "码率",
@@ -1250,7 +1268,7 @@ impl MainView {
                         }))
                         .into_any_element()
                 };
-                let desc = (!p.granted).then(|| SharedString::from(p.hint));
+                let desc = (!p.granted).then(|| SharedString::from(p.hint.to_string()));
                 g = g.child(setting_row(p.name, desc, state, i == 0 && !needs_perm && warning.is_none(), &theme));
             }
             #[cfg(target_os = "macos")]
@@ -1383,8 +1401,11 @@ impl MainView {
         );
         let chroma_no_hevc = s.hevc == Some(false);
         let chroma_h264 = st.codec == CodecPref::H264;
-        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
-        let chroma_tip = if chroma_no_hevc {
+        let chroma_regions_only = st.composes_regions() && (chroma_no_hevc || chroma_h264);
+        let chroma_disabled = busy || !chroma_regions_only && (chroma_no_hevc || chroma_h264);
+        let chroma_tip = if chroma_regions_only {
+            "控制 Mac 时由局部更新传 4:4:4，不挑编码；控制 Windows 需要 H.265 (HEVC)，否则自动回退 4:2:0"
+        } else if chroma_no_hevc {
             "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
         } else if chroma_h264 {
             "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"
@@ -1483,6 +1504,13 @@ impl MainView {
                             |c, v| c.settings.cursor_in_video = v,
                             false,
                             cx,
+                        ))
+                        .child(setting_row(
+                            "传输分辨率上限",
+                            Some("默认按对方屏幕的原尺寸传，窗口比它小时按窗口大小。对方的显卡编码 4K 太慢、帧率上不去时可以限制".into()),
+                            Select::new(&self.resolution).disabled(busy).w(px(210.)),
+                            false,
+                            &theme,
                         ))
                         .child(toggle(
                             "stats",

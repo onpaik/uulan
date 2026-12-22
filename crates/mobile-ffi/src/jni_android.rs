@@ -26,6 +26,7 @@ use crate::{
     NetSession,
 };
 use uulan_core::files::ClipFiles;
+use uulan_core::proto::ScrollKind;
 use uulan_core::session_ui;
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
@@ -454,11 +455,13 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netScroll(
     handle: jlong,
     dx: jint,
     dy: jint,
+    precise: jboolean,
 ) {
     let keep = session(handle);
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
-        (*ptr).input.scroll(dx as i16, dy as i16);
+        let kind = if precise != 0 { ScrollKind::Fingers } else { ScrollKind::Wheel };
+        (*ptr).input.scroll(dx as i16, dy as i16, kind);
     }
 }
 
@@ -576,8 +579,8 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacyMode
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass) -> jni::sys::jstring {
-    new_jstring(&mut env, &crate::super_screens_json())
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass, host_os: jint) -> jni::sys::jstring {
+    new_jstring(&mut env, &crate::super_screens_json(host_os as u8))
 }
 
 /// Picks 超级屏 size `index` (again: off); returns the note to show.

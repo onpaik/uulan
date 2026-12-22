@@ -29,7 +29,7 @@ use uulan_core::config::{self, Config, Settings};
 use uulan_core::discovery;
 use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, Transfers};
 use uulan_core::net::{self, AudioQueue, Closer, Event, Frame, FrameSinkSlot, InputSender, Params, SessionInfo, Stats};
-use uulan_core::proto::DEFAULT_PORT;
+use uulan_core::proto::{ScrollKind, DEFAULT_PORT};
 use uulan_core::session_ui;
 
 pub(crate) const EV_CURSOR_SHAPE: u32 = 1;
@@ -347,6 +347,7 @@ pub(crate) fn mobile_build_params_impl(
         "fps": p.fps,
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
+        "prefer_hevc": p.prefer_hevc,
         "chroma_444": p.chroma_444,
         "cursor_in_video": p.cursor_in_video,
         "audio": p.audio,
@@ -386,18 +387,19 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
     let host = v["host"].as_str().unwrap_or_default().to_string();
     let port = int("port", DEFAULT_PORT as u64) as u16;
     let (vw, vh) = (int("viewport_w", 0) as u16, int("viewport_h", 0) as u16);
-    let hevc = flag("hevc");
+    let (hevc, regions) = (flag("hevc"), flag("regions"));
     let p = Params {
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
         fps: int("fps", 60) as u16,
         bitrate_kbps: int("kbps", 50_000) as u32,
         hevc,
+        prefer_hevc: flag("prefer_hevc"),
         cursor_in_video: flag("cursor_in_video"),
         audio: flag("audio"),
         clipboard: flag("clipboard"),
         adb_forward: cfg!(target_os = "macos") && flag("adb_forward"),
-        chroma_444: hevc && flag("chroma_444"),
+        chroma_444: (hevc || regions) && flag("chroma_444"),
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),
         swap_ctrl_cmd: flag("swap_ctrl_cmd"),
@@ -406,9 +408,17 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
-        regions: false,
+        // Region updates: a viewer that composes them (the Mac one; they need no 4:4:4 decoder).
+        regions,
     };
-    let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
+    let mut c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
+    // 4:4:4 granted without region updates (a Windows host, or one that couldn't make them) on a
+    // viewer that can't decode it: once more in 4:2:0, as the Windows viewer does.
+    if c.info.chroma_444 && !c.info.regions && p.regions && !flag("decodes_444") {
+        log("viewer: 4:4:4 granted without region updates, can't decode it here: again in 4:2:0");
+        drop(c);
+        c = net::connect(&host, port, &Params { chroma_444: false, ..p }).map_err(|e| format!("{e:#}"))?;
+    }
     #[cfg(unix)]
     let tcp_fd = c.tcp_fd();
     #[cfg(not(unix))]
@@ -456,6 +466,8 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "kbps": i.bitrate_kbps,
         "hevc": i.hevc,
         "chroma_444": i.chroma_444,
+        "regions": i.regions,
+        "dual_atlas": i.dual_atlas,
         "audio": i.audio,
         "clipboard": i.clipboard,
         "file_clip": i.file_clip,
@@ -545,12 +557,12 @@ where
                             on_event(EV_CLIPBOARD_FILES, c.id, 0, 0, 0, 0, clip_json(&c).to_string().as_bytes())
                         }
                         // a = the state, data = what to tell the user (may be empty).
-                        Event::Privacy(state) => {
-                            let (note, resend) = privacy.lock().unwrap().on_state(state);
+                        Event::Privacy(state, why) => {
+                            let (note, resend) = privacy.lock().unwrap().on_state(state, &why);
                             if let Some(mode) = resend {
                                 input.privacy(mode, None);
                             }
-                            on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, note.unwrap_or("").as_bytes())
+                            on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, note.unwrap_or_default().as_bytes())
                         }
                         Event::Bye(code) => bye = Some(code),
                         Event::HostError { retry, text } => {
@@ -677,9 +689,9 @@ pub unsafe extern "C" fn uulan_net_mouse_button(h: *const NetSession, button: u8
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uulan_net_scroll(h: *const NetSession, dx: i16, dy: i16) {
+pub unsafe extern "C" fn uulan_net_scroll(h: *const NetSession, dx: i16, dy: i16, flags: u8) {
     if !h.is_null() {
-        (*h).input.scroll(dx, dy);
+        (*h).input.scroll(dx, dy, ScrollKind::from_flags(flags));
     }
 }
 
@@ -787,8 +799,8 @@ pub(crate) fn privacy_ask(s: &NetSession, mode: u8) {
     s.input.privacy(mode, None);
 }
 
-/// 超级屏: mode 2 of uulan_net_privacy_mode with the size of the virtual monitor a Windows host
-/// shows meanwhile (pixels, scale in percent) instead of this viewer's screen.
+/// 超级屏: mode 2 of uulan_net_privacy_mode with the size of the virtual monitor the host's windows
+/// gather on (pixels, scale in percent; 0 × 0: this viewer's screen).
 #[no_mangle]
 pub unsafe extern "C" fn uulan_net_super_screen(h: *const NetSession, w: u16, hgt: u16, scale: u16) {
     if !h.is_null() {
@@ -800,16 +812,11 @@ pub unsafe extern "C" fn uulan_net_super_screen(h: *const NetSession, w: u16, hg
     }
 }
 
-/// 超级屏's sizes (uulan_core::session::SUPER_SCREENS), as JSON [{index, label, width, height,
-/// scale}]; 0 × 0 is this viewer's own screen.
-pub(crate) fn super_screens_json() -> String {
-    let all: Vec<_> = uulan_core::session::SUPER_SCREENS
-        .iter()
-        .enumerate()
-        .map(|(k, (label, size))| {
-            let (w, h, scale) = size.unwrap_or((0, 0, 0));
-            serde_json::json!({"index": k, "label": label, "width": w, "height": h, "scale": scale})
-        })
+/// 超级屏's sizes for a host with this OS (uulan_core::session::super_screens), as JSON [{index,
+/// label, width, height, scale}]: not every index is in it. 0 × 0 is this viewer's own screen.
+pub(crate) fn super_screens_json(host_os: u8) -> String {
+    let all: Vec<_> = uulan_core::session::super_screens(host_os)
+        .map(|(k, label, (w, h, scale))| serde_json::json!({"index": k, "label": label, "width": w, "height": h, "scale": scale}))
         .collect();
     serde_json::Value::Array(all).to_string()
 }
@@ -832,12 +839,12 @@ pub(crate) fn super_screen_current(s: &NetSession) -> i32 {
     if !p.dark() {
         return -1;
     }
-    uulan_core::session::SUPER_SCREENS.iter().position(|(_, size)| *size == p.screen).map_or(-1, |k| k as i32)
+    uulan_core::session::SUPER_SCREENS.iter().position(|(_, size)| Some(*size) == p.screen).map_or(-1, |k| k as i32)
 }
 
 #[no_mangle]
-pub extern "C" fn uulan_mobile_super_screens() -> *mut c_char {
-    c_string(&super_screens_json())
+pub extern "C" fn uulan_mobile_super_screens(host_os: u8) -> *mut c_char {
+    c_string(&super_screens_json(host_os))
 }
 
 /// Picks 超级屏 size `index` of uulan_mobile_super_screens (again: off). Returns the note to show
@@ -924,6 +931,152 @@ pub(crate) fn net_stats_impl(s: &NetSession) -> (u64, u64, u64) {
         *w = Window { since_us: now, ..Window::default() };
     }
     (frames, bytes, rtt_us)
+}
+
+// ---- region updates (a viewer that composes them: the Mac one) ----
+
+/// A block of a region update: from (`src_x`, `src_y`) of its picture (an atlas, the canvas
+/// before the update for moves) to `x`, `y`, `w`, `h` of the canvas.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UulanRegionMove {
+    pub src_x: u16,
+    pub src_y: u16,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// A region packet as `uulan_core::regions::Update::decode` reads it. The pictures are byte
+/// ranges of the packet: one Annex B access unit each (Route::Inline: the LZ4 row).
+#[repr(C)]
+#[derive(Default)]
+pub struct UulanRegionUpdate {
+    pub base: u32,
+    /// uulan_core::regions::Route: 2 moves only, 3 atlas, 4 masked (a whole-size picture of
+    /// which only the copies count), 5 inline.
+    pub route: u8,
+    /// The pictures have full chroma (Plan::packed_444).
+    pub packed_444: bool,
+    pub intra: bool,
+    pub second_intra: bool,
+    /// The first picture's size (route 3; 0 otherwise) and the second atlas' (0: none).
+    pub atlas_w: u16,
+    pub atlas_h: u16,
+    pub second_w: u16,
+    pub second_h: u16,
+    pub data_off: u32,
+    pub data_len: u32,
+    pub second_off: u32,
+    pub second_len: u32,
+    pub n_moves: u32,
+    pub n_copies: u32,
+    /// Copies taken from the first picture; the rest come from the second.
+    pub first_copies: u32,
+}
+
+/// The most blocks of one packet, moves or copies (uulan_core::regions' limit).
+pub const REGION_MAX_RUNS: usize = 8192;
+
+/// Reads region packet `bytes` for frame `id` of a `w`×`h` canvas into `out`, its moves and copies
+/// into `moves` and `copies` (room for `cap` each). False if it isn't a valid one.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_region_decode(
+    bytes: *const u8,
+    len: usize,
+    w: u32,
+    h: u32,
+    id: u32,
+    out: *mut UulanRegionUpdate,
+    moves: *mut UulanRegionMove,
+    copies: *mut UulanRegionMove,
+    cap: usize,
+) -> bool {
+    use uulan_core::regions::{Route, Update};
+    if bytes.is_null() || out.is_null() || moves.is_null() || copies.is_null() {
+        return false;
+    }
+    let packet = std::slice::from_raw_parts(bytes, len);
+    let Some(u) = Update::decode(packet, (w, h), id) else { return false };
+    let plan = &u.plan;
+    if plan.moves.len() > cap || plan.copies.len() > cap {
+        return false;
+    }
+    let block = |m: &uulan_core::regions::Move| UulanRegionMove {
+        src_x: m.src_x,
+        src_y: m.src_y,
+        x: m.dst.x,
+        y: m.dst.y,
+        w: m.dst.w,
+        h: m.dst.h,
+    };
+    for (i, m) in plan.moves.iter().enumerate() {
+        *moves.add(i) = block(m);
+    }
+    for (i, m) in plan.copies.iter().enumerate() {
+        *copies.add(i) = block(m);
+    }
+    let offset = |d: &[u8]| (d.as_ptr() as usize).saturating_sub(bytes as usize) as u32;
+    let (atlas_w, atlas_h) = match plan.route {
+        Route::Atlas => match plan.dimensions(w as u16, h as u16) {
+            Some(d) => d,
+            None => return false,
+        },
+        _ => (0, 0),
+    };
+    let mut r = UulanRegionUpdate {
+        base: u.base,
+        route: plan.route as u8,
+        packed_444: plan.packed_444,
+        intra: u.intra,
+        atlas_w,
+        atlas_h,
+        data_off: offset(u.data),
+        data_len: u.data.len() as u32,
+        n_moves: plan.moves.len() as u32,
+        n_copies: plan.copies.len() as u32,
+        first_copies: plan.copies.len() as u32,
+        ..Default::default()
+    };
+    if let Some(e) = &u.second {
+        r.second_intra = e.intra;
+        (r.second_w, r.second_h) = e.size;
+        r.second_off = offset(e.data);
+        r.second_len = e.data.len() as u32;
+        r.first_copies = e.first_copies as u32;
+    }
+    *out = r;
+    true
+}
+
+/// The NV12 picture of an inline packet's data (Route::Inline) for a `w`×`h` canvas: luma rows,
+/// then chroma rows, `*out_w` bytes each, into `out` (room for `cap` bytes). False if invalid.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_region_inline(
+    data: *const u8,
+    len: usize,
+    w: u16,
+    h: u16,
+    packed_444: bool,
+    out: *mut u8,
+    cap: usize,
+    out_w: *mut u16,
+    out_h: *mut u16,
+) -> bool {
+    if data.is_null() || out.is_null() || out_w.is_null() || out_h.is_null() {
+        return false;
+    }
+    let bytes = std::slice::from_raw_parts(data, len);
+    let Some((pixels, (pw, ph))) = uulan_core::regions::unpack_inline(bytes, w, h, packed_444) else {
+        return false;
+    };
+    if pixels.len() > cap {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, pixels.len());
+    (*out_w, *out_h) = (pw, ph);
+    true
 }
 
 #[no_mangle]
@@ -1501,8 +1654,10 @@ mod tests {
         assert_eq!(mac_combos[0]["index"], 0);
         assert_eq!(mac_combos[0]["keys"], "⌘⌥Esc");
 
-        let sizes: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens())).unwrap();
+        let sizes: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens(OS_MAC))).unwrap();
         assert_eq!(sizes.as_array().unwrap().len(), uulan_core::session::SUPER_SCREENS.len());
+        let on_windows: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens(OS_WINDOWS))).unwrap();
+        assert_eq!(on_windows[4]["index"], 5);
         assert_eq!((sizes[0]["width"].as_u64(), sizes[3]["width"].as_u64()), (Some(0), Some(3840)));
         assert_eq!(uulan_key_from_hid(0x04), 0x1E);
         assert_eq!(uulan_key_from_mac(0x00), 0x1E);
@@ -1537,7 +1692,7 @@ mod tests {
         assert!(!opts["resolutions"].as_array().unwrap().is_empty());
         assert_eq!(opts["fps_choices"], json!([30, 60, 90, 120, 144]));
 
-        let settings_c = CString::new(r#"{"resolution":"R1080","fps":60,"quality":"High"}"#).unwrap();
+        let settings_c = CString::new(r#"{"max_resolution":"R1080","fps":60,"quality":"High"}"#).unwrap();
         let pw_c = CString::new("123456").unwrap();
         let built: Value = serde_json::from_str(&take_c_str(unsafe {
             uulan_mobile_build_params(settings_c.as_ptr(), pw_c.as_ptr(), 0, 1920, 1080, true)

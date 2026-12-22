@@ -27,6 +27,7 @@ type EventCb = extern "C" fn(*mut c_void, *const c_char);
 extern "C" {
     fn ls_init(selftest: bool);
     fn ls_selftest(seconds: i32) -> i32;
+    fn ls_host_probe();
     fn ls_free(p: *mut c_char);
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
@@ -36,6 +37,7 @@ extern "C" {
     fn ls_permissions() -> u32;
     fn ls_autostart() -> i32;
     fn ls_set_autostart(on: bool) -> *mut c_char;
+    fn ls_started_at_login() -> bool;
     fn ls_open_permission_settings(kind: i32);
     fn ls_viewer_open(json: *const c_char, cb: EventCb, ctx: *mut c_void) -> u64;
     fn ls_viewer_close(id: u64);
@@ -83,6 +85,11 @@ pub fn init(selftest: bool) {
 /// (host/Sources/UulanMac/SelfTest.swift). The process exit code: 0 passed, 1 failed, 2 couldn't run.
 pub fn selftest(seconds: u32) -> i32 {
     unsafe { ls_selftest(seconds.min(600) as i32) }
+}
+
+/// `uulan --host-probe`: this Mac's displays and hardware encoders, on stdout (before `init`).
+pub fn host_probe() {
+    unsafe { ls_host_probe() }
 }
 
 pub fn hevc_available() -> bool {
@@ -168,6 +175,10 @@ impl HostBackend for MacHost {
         take(unsafe { ls_set_autostart(on) }).map_or(Ok(()), Err)
     }
 
+    fn started_at_login(&self) -> bool {
+        unsafe { ls_started_at_login() }
+    }
+
     fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
         host::start(port, password, on_status).map_err(|e| anyhow::anyhow!("无法开启被控端：{e:#}"))
     }
@@ -191,7 +202,7 @@ impl HostBackend for MacHost {
                 name: "屏幕录制",
                 granted: p & 1 != 0,
                 required: true,
-                hint: "未允许：对方看不到这台 Mac 的画面",
+                hint: "未允许：对方看不到这台 Mac 的画面".into(),
                 action: "打开系统设置",
                 done: "已允许",
                 warning: None,
@@ -200,7 +211,7 @@ impl HostBackend for MacHost {
                 name: "辅助功能",
                 granted: p & 2 != 0,
                 required: true,
-                hint: "未允许：对方的键盘和鼠标操作无效",
+                hint: "未允许：对方的键盘和鼠标操作无效".into(),
                 action: "打开系统设置",
                 done: "已允许",
                 warning: None,
@@ -327,7 +338,11 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "fps": p.fps,
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
-        "chroma_444": p.hevc && p.chroma_444 && hevc_444_available(),
+        "prefer_hevc": p.prefer_hevc,
+        // Region updates bring 4:4:4 without a 4:4:4 decoder (Swift asks for them only where it
+        // can compose them, Rust again in 4:2:0 if the host grants 4:4:4 without them).
+        "chroma_444": p.chroma_444 && (p.regions || hevc_444_available()),
+        "regions": p.regions,
         "audio": p.audio,
         "clipboard": p.clipboard,
         "adb_forward": p.adb_forward,
@@ -416,18 +431,20 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool) {
+fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, bool, u32, bool, bool) {
     (
         p.width,
         p.height,
         p.fps,
         p.bitrate_kbps,
         p.hevc,
+        p.prefer_hevc,
         p.chroma_444,
         p.audio,
         p.clipboard,
         p.display_id,
         p.cursor_in_video,
+        p.regions,
     )
 }
 
@@ -524,6 +541,7 @@ impl MacSession {
         let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
         let hevc = v["hevc"].as_bool().unwrap_or(false);
         let chroma_444 = v["chroma_444"].as_bool().unwrap_or(false);
+        let regions = v["regions"].as_bool().unwrap_or(false);
         let displays: Vec<proto::DisplayInfo> = v["displays"]
             .as_array()
             .map(|a| {
@@ -574,13 +592,7 @@ impl MacSession {
         end.display_id = display_id;
         end.displays = displays.clone();
 
-        let codec_name = if hevc {
-            if chroma_444 { "HEVC 4:4:4" } else { "HEVC" }
-        } else if chroma_444 {
-            "H.264 4:4:4"
-        } else {
-            "H.264"
-        };
+        let codec_name = session_ui::codec_name(hevc, chroma_444, regions);
         *ctl.status.lock().unwrap() = format!(
             "{} {}×{} @ {} fps · {} Mbit/s · {}",
             host_name,
@@ -601,7 +613,7 @@ impl MacSession {
             kbps,
             hevc,
             chroma_444,
-            regions: false,
+            regions,
             display_id,
             displays,
             decoder: None,

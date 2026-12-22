@@ -4,6 +4,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod adb;
+pub mod audio;
 pub mod clip_watch;
 pub mod config;
 pub mod keymap;
@@ -18,6 +19,7 @@ pub mod session;
 pub mod session_ui;
 pub mod update;
 pub mod wetype;
+pub mod work;
 
 use std::sync::OnceLock;
 

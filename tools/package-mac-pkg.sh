@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Wraps dist/uulan.app (tools/package-mac.sh) in the installer package dist/uulan.pkg:
 #   tools/package-mac-pkg.sh [OUT.pkg]
+#   tools/package-mac-pkg.sh --intel [OUT.pkg]    dist/intel/uulan.app, in dist/intel/uulan.pkg
 #
 # The package is how a Mac installs and updates uulan (installer/macos):
 #   scripts/preinstall    quits every running uulan, notes the installed copy's signature
@@ -13,10 +14,23 @@
 # Security; the app it installs is not quarantined, so it opens without asking.
 set -eu
 ROOT=${0:A:h:h}
-APP=$ROOT/dist/uulan.app
-OUT=${1:-$ROOT/dist/uulan.pkg}
+zparseopts -D -F -- -intel=intel || exit 2
+DIST=$ROOT/dist${intel:+/intel}
+APP=$DIST/uulan.app
+OUT=${1:-$DIST/uulan.pkg}
 [[ $OUT = /* ]] || OUT=$PWD/$OUT
-[[ -d $APP ]] || { echo "no $APP: run tools/package-mac.sh first"; exit 1 }
+[[ -d $APP ]] || { echo "no $APP: run tools/package-mac.sh${intel:+ --intel} first"; exit 1 }
+# --target 与原生构建都写入 dist，按实际二进制确定安装包架构。
+arch=$(lipo -archs "$APP/Contents/MacOS/uulan")
+case "$arch" in
+  arm64) archs=arm64 ;;
+  x86_64) archs=x86_64,arm64 ;;  # 允许在 Apple 芯片上打开并提示下载正确的包
+  *) echo "无法识别应用架构 $arch" >&2; exit 1 ;;
+esac
+if [[ -n $intel && $arch != x86_64 ]]; then
+  echo "$APP 不是 Intel 应用" >&2
+  exit 1
+fi
 
 plist=$APP/Contents/Info.plist
 min_os=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' $plist)
@@ -35,9 +49,7 @@ plutil -replace 0.BundleIsRelocatable -bool NO $work/component.plist
 
 pkgbuild --root $work/root --component-plist $work/component.plist --identifier $id.pkg --version $version \
   --install-location /Applications --scripts $ROOT/installer/macos/scripts $work/pkgs/uulan-app.pkg >/dev/null
-arch=$(lipo -archs "$APP/Contents/MacOS/uulan" | tr ' ' ',')
-[[ -n $arch ]] || arch=arm64
-sed -e "s/@VERSION@/$version/g" -e "s/@PKGID@/$id.pkg/g" -e "s/@ARCH@/$arch/g" \
+sed -e "s/@VERSION@/$version/g" -e "s/@PKGID@/$id.pkg/g" -e "s/@ARCHS@/$archs/g" \
   -e "s/@MIN_OS@/$min_os/g" $ROOT/installer/macos/distribution.xml >$work/distribution.xml
 sign=()
 [[ -n ${UULAN_PKG_SIGN_ID:-} ]] && sign=(--sign $UULAN_PKG_SIGN_ID)

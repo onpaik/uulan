@@ -1,8 +1,9 @@
 //! Cross-platform networking: TCP control, UDP video reassembly + NACK, clock sync, input sending.
 
+pub use crate::audio::AudioQueue;
 use crate::proto::*;
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -28,6 +29,9 @@ pub struct Params {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    /// Without `hevc`: HEVC all the same if the host's encoder is as fast with it.
+    /// With it: chosen automatically, so region updates in H.264 do too if the host has no others.
+    pub prefer_hevc: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     pub audio: bool,
@@ -43,7 +47,7 @@ pub struct Params {
     /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
     /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
-    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
+    /// Ask for region updates (`regions`; a viewer that composes them: Windows, Mac).
     pub regions: bool,
 }
 
@@ -78,8 +82,9 @@ pub struct SessionInfo {
     pub host_os: u8,
     /// CAP_* bits (HelloAck trailer after the OS; `legacy_caps` for older hosts).
     pub caps: u32,
-    /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
+    /// The host sends region updates (asked for with `Params::regions`, granted).
     pub regions: bool,
+    pub dual_atlas: bool,
 }
 
 impl SessionInfo {
@@ -125,8 +130,9 @@ pub enum Event {
     },
     /// The host is about to close the session on purpose (BYE_* reason).
     Bye(u8),
-    /// Privacy screen state on the host (PRIVACY_*).
-    Privacy(u8),
+    /// Privacy screen state on the host (PRIVACY_*), and why it is the cover when the displays were
+    /// to go dark (may be empty).
+    Privacy(u8, String),
     /// The host shows its lock screen / a UAC prompt and can't capture it (T_SECURE_DESKTOP).
     SecureDesktop(bool),
     /// Windows drops the viewer's input on the host: the window in front (this exe) runs as
@@ -140,87 +146,6 @@ pub enum Event {
     /// Something the user should know; the session goes on.
     Notice(String),
     Disconnected(String),
-}
-
-/// PCM from the host, waiting to be played. The player pulls; the UDP thread pushes.
-#[derive(Default)]
-pub struct AudioQueue {
-    inner: Mutex<AudioInner>,
-    pub packets: AtomicU64,
-    pub lost: AtomicU64,
-}
-
-#[derive(Default)]
-struct AudioInner {
-    samples: VecDeque<i16>,
-    rate: u32,
-    channels: u16,
-    last_seq: u32,
-    playing: bool,
-}
-
-impl AudioQueue {
-    /// (sample rate, channels) of the stream, once the first packet arrived.
-    pub fn format(&self) -> Option<(u32, u16)> {
-        let i = self.inner.lock().unwrap();
-        (i.rate != 0).then_some((i.rate, i.channels))
-    }
-
-    fn push(&self, seq: u32, rate: u32, channels: u16, pcm: &[u8]) {
-        let mut i = self.inner.lock().unwrap();
-        if i.rate != rate || i.channels != channels {
-            i.samples.clear();
-            i.rate = rate;
-            i.channels = channels;
-        } else if i.last_seq != 0 && seq != i.last_seq.wrapping_add(1) {
-            let gap = seq.wrapping_sub(i.last_seq).wrapping_sub(1);
-            if gap < 1000 {
-                self.lost.fetch_add(gap as u64, Relaxed);
-            } else {
-                return; // late duplicate / reordered packet
-            }
-        }
-        i.last_seq = seq;
-        i.samples.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
-        // Never let latency build up: keep at most ~120 ms queued.
-        let max = (rate as usize * channels as usize) * 120 / 1000;
-        let len = i.samples.len();
-        if len > max {
-            let target = (rate as usize * channels as usize) * 40 / 1000;
-            let drop = len - target;
-            i.samples.drain(..drop - drop % channels.max(1) as usize);
-        }
-        self.packets.fetch_add(1, Relaxed);
-    }
-
-    /// Fills `out` (interleaved). Waits for `prebuffer_ms` after an underrun so playback
-    /// doesn't stutter; returns how many samples were real audio.
-    pub fn pop(&self, out: &mut [i16], prebuffer_ms: u32) -> usize {
-        let mut i = self.inner.lock().unwrap();
-        let per_ms = (i.rate as usize * i.channels as usize) / 1000;
-        if !i.playing {
-            if per_ms == 0 || i.samples.len() < per_ms * prebuffer_ms as usize {
-                out.fill(0);
-                return 0;
-            }
-            i.playing = true;
-        }
-        let n = out.len().min(i.samples.len());
-        for (o, s) in out.iter_mut().zip(i.samples.drain(..n)) {
-            *o = s;
-        }
-        out[n..].fill(0);
-        if n < out.len() {
-            i.playing = false; // underrun: rebuffer
-        }
-        n
-    }
-
-    pub fn queued_ms(&self) -> u32 {
-        let i = self.inner.lock().unwrap();
-        let per_ms = (i.rate as usize * i.channels as usize) / 1000;
-        if per_ms == 0 { 0 } else { (i.samples.len() / per_ms) as u32 }
-    }
 }
 
 /// Closes a connection on drop: stops the UDP thread and shuts the TCP socket so the
@@ -684,9 +609,9 @@ impl InputSender {
     }
 
     /// Units of 1/120 wheel notch; dy > 0 scrolls up.
-    pub fn scroll(&self, dx: i16, dy: i16) {
-        let mut w = Writer::with_capacity(4);
-        w.i16(dx).i16(dy);
+    pub fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        let mut w = Writer::with_capacity(5);
+        w.i16(dx).i16(dy).u8(kind.flags());
         self.tcp_send(T_SCROLL, &w.0);
     }
 
@@ -812,7 +737,8 @@ impl InputSender {
 
     /// Privacy screen on the host (PRIVACY_MODE_*): its own displays go black (or show the
     /// viewer's picture) or go dark; the stream doesn't. `screen`: for PRIVACY_MODE_DISPLAYS_OFF,
-    /// the virtual monitor a Windows host shows meanwhile (超级屏); None: this viewer's screen.
+    /// the virtual monitor the host's windows gather on meanwhile (超级屏; OWN_SCREEN: the size of
+    /// this viewer's); None: just dark (a Windows host takes that as OWN_SCREEN).
     pub fn privacy(&self, mode: u8, screen: Option<crate::session::Screen>) {
         if mode != PRIVACY_MODE_OFF {
             self.sync_privacy_image();
@@ -946,7 +872,11 @@ fn hello(p: &Params) -> Vec<u8> {
         .u16(p.height)
         .u16(p.fps)
         .u32(p.bitrate_kbps)
-        .u8(p.hevc as u8)
+        .u8(match (p.hevc, p.prefer_hevc) {
+            (true, _) => CODEC_HEVC,
+            (false, true) => CODEC_PREFER_HEVC,
+            (false, false) => CODEC_H264,
+        })
         .u8(flags)
         .u32(p.display_id)
         .u16(pw.len() as u16)
@@ -963,9 +893,22 @@ fn hello(p: &Params) -> Vec<u8> {
     }
     // The stream trailer: the HelloAck then ends with what was granted.
     if p.regions {
-        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS);
+        use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_H264_TOO, CAP_REGIONS, CAP_TIERS};
+        w.u32(
+            CAP_REGIONS
+                | CAP_TIERS
+                | CAP_DUAL_ATLAS
+                | if p.chroma_444 { CAP_444 } else { 0 }
+                | if p.hevc && p.prefer_hevc { CAP_H264_TOO } else { 0 },
+        );
     }
     w.0
+}
+
+/// A stream by its parts, in logs and test reports: "HEVC 4:4:4 regions".
+pub fn stream_name(hevc: bool, chroma_444: bool, regions: bool) -> String {
+    let codec = if hevc { "HEVC" } else { "H.264" };
+    format!("{codec}{}{}", if chroma_444 { " 4:4:4" } else { "" }, if regions { " regions" } else { "" })
 }
 
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
@@ -1012,6 +955,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             host_os: OS_MAC,
             caps: 0,
             regions: false,
+            dual_atlas: false,
         })
         .and_then(|mut info| {
             let granted = r.u8()?;
@@ -1029,7 +973,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
             let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
-            info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
+            use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
+            let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
+            info.regions = stream & needed == needed;
+            info.dual_atlas = info.regions && stream & CAP_DUAL_ATLAS != 0;
             Some(info)
         })
     };
@@ -1249,7 +1196,7 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             }
             _ => None,
         },
-        T_PRIVACY => Some(Event::Privacy(r.u8()?)),
+        T_PRIVACY => Some(Event::Privacy(r.u8()?, String::from_utf8_lossy(r.rest()).into_owned())),
         T_SECURE_DESKTOP => Some(Event::SecureDesktop(r.u8()? != 0)),
         T_INPUT_BLOCKED => Some(Event::InputBlocked(match r.u8()? {
             0 => None,
@@ -1409,7 +1356,9 @@ struct UdpRx {
     small_asked_us: u64,
     small_seen: bool,
     small_told: bool,
-    /// Debug: drop this fraction of incoming video packets (UULAN_DROP=percent).
+    /// When the sound was last looked at for the log, and its packets lost and dropouts then.
+    audio_logged: (u64, u64, u64),
+    /// Debug: drop this fraction of incoming video and sound packets (UULAN_DROP=percent).
     drop_rate: f64,
     /// Debug: drop video packets that don't fit this MTU (UULAN_MTU=bytes).
     mtu: usize,
@@ -1471,6 +1420,7 @@ impl UdpRx {
             small_asked_us: 0,
             small_seen: false,
             small_told: false,
+            audio_logged: (now_us(), 0, 0),
             mtu: std::env::var("UULAN_MTU").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
@@ -1530,6 +1480,34 @@ impl UdpRx {
             self.small_told = true;
             crumb("the host doesn't know small packets");
             let _ = self.notices.send(Event::Notice(SMALL_PACKETS_UNSUPPORTED.into()));
+        }
+    }
+
+    fn ask_for_audio(&self, now: u64) {
+        let missing = self.audio.missing(now, self.rtt_us);
+        if missing.is_empty() {
+            return;
+        }
+        let mut w = Writer::with_capacity(8 + missing.len() * 4);
+        w.udp_header(U_AUDIO_NACK, 0, self.token);
+        for seq in missing {
+            w.u32(seq);
+        }
+        self.send(&w.0);
+    }
+
+    /// Once a minute, when the sound had to be covered up or stopped meanwhile.
+    fn log_audio(&mut self, now: u64) {
+        if now.saturating_sub(self.audio_logged.0) < 60_000_000 {
+            return;
+        }
+        let (lost, dropouts) = (self.audio.lost.load(Relaxed), self.audio.dropouts.load(Relaxed));
+        let (_, lost0, dropouts0) = std::mem::replace(&mut self.audio_logged, (now, lost, dropouts));
+        if lost != lost0 || dropouts != dropouts0 {
+            crumb(&format!(
+                "audio: {} packets lost for good, {} dropouts in the last minute, {} ms queued",
+                lost - lost0, dropouts - dropouts0, self.audio.queued_ms()
+            ));
         }
     }
 
@@ -1709,7 +1687,10 @@ impl UdpRx {
                 self.rtt_us = if self.rtt_us == 0 { rtt } else { rtt.min((self.rtt_us * 7 + rtt) / 8 + 200) };
             }
             U_AUDIO => {
-                let (Some(seq), Some(_cap), Some(rate), Some(ch), Some(frames)) = (r.u32(), r.u64(), r.u32(), r.u8(), r.u16())
+                if self.simulated_loss() {
+                    return;
+                }
+                let (Some(seq), Some(cap), Some(rate), Some(ch), Some(frames)) = (r.u32(), r.u64(), r.u32(), r.u8(), r.u16())
                 else {
                     return;
                 };
@@ -1717,7 +1698,8 @@ impl UdpRx {
                 if ch == 0 || pcm.len() != frames as usize * ch as usize * 2 {
                     return;
                 }
-                self.audio.push(seq, rate, ch as u16, pcm);
+                self.audio.push(seq, cap, rate, ch as u16, pcm, rx_now);
+                self.ask_for_audio(rx_now);
             }
             U_HEARTBEAT => {
                 self.big_lost_heartbeats = self.big_lost_heartbeats.saturating_add(1);
@@ -1891,6 +1873,8 @@ impl UdpRx {
     }
 
     fn tick(&mut self, now: u64) {
+        self.ask_for_audio(now);
+        self.log_audio(now);
         // With telemetry, ping often: the host judges queueing by the smallest RTT of each
         // report, which a periodic Wi-Fi stall can't raise but a standing queue does.
         if now.saturating_sub(self.last_ping) >= if self.telemetry_enabled { 50_000 } else { 200_000 } {
@@ -2388,6 +2372,7 @@ mod tests {
             fps: 120,
             bitrate_kbps: 58_000,
             hevc: false,
+            prefer_hevc: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: true,
@@ -2420,6 +2405,23 @@ mod tests {
         assert_eq!(tail(&p), [0, 0, 3840, 2160, 150]);
         p.screen = Some((0, 0, 100));
         assert!(tail(&p).is_empty());
+        p.screen = None;
+        p.regions = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
+        p.chroma_444 = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        // HEVC because the viewer is set to it, or automatically.
+        p.hevc = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        p.prefer_hevc = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024, 0]);
+    }
+
+    #[test]
+    fn hello_codec() {
+        // After version, width, height, fps and kbps.
+        let codec = |hevc, prefer_hevc| hello(&Params { hevc, prefer_hevc, ..test_params() })[12];
+        assert_eq!([codec(false, false), codec(true, false), codec(true, true), codec(false, true)], [0, 1, 1, 2]);
     }
 
     fn hello_ack_payload() -> Vec<u8> {
@@ -2477,15 +2479,19 @@ mod tests {
 
     #[test]
     fn adb_requires_both_opt_in_and_host_support() {
-        for (enabled, supported) in [(true, false), (false, true)] {
+        for (enabled, caps) in [
+            (true, None),
+            (true, Some(CAP_HEVC_REGIONS | CAP_REGIONS_ANY_CODEC)),
+            (false, Some(CAP_ADB_FORWARD)),
+        ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let srv = std::thread::spawn(move || {
                 let (mut s, _) = listener.accept().unwrap();
                 assert_eq!(read_msg(&mut s).unwrap().0, T_HELLO);
                 let mut ack = hello_ack_payload();
-                if supported {
-                    ack.extend_from_slice(&CAP_ADB_FORWARD.to_le_bytes());
+                if let Some(caps) = caps {
+                    ack.extend_from_slice(&caps.to_le_bytes());
                 }
                 write_msg(&mut s, T_HELLO_ACK, &ack).unwrap();
                 write_msg(&mut s, T_ADB_START, &[0]).unwrap();

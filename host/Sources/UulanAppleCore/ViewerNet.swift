@@ -58,6 +58,8 @@ public struct ViewerParams: Equatable, Sendable {
     public var fps: Int
     public var kbps: Int
     public var hevc: Bool
+    /// Without `hevc`: HEVC all the same if the host's encoder is as fast with it.
+    public var preferHevc: Bool
     public var audio: Bool
     public var clipboard: Bool
     public var adbForward = false
@@ -72,6 +74,9 @@ public struct ViewerParams: Equatable, Sendable {
     /// The monitor the session window is shown on (physical pixels and scale in percent). Nil
     /// falls back to `ViewerSession.localScreen` / the main display.
     public var screen: (width: Int, height: Int, scale: Int)?
+    /// Ask for region updates (composed here: ViewerRegions.swift; they bring 4:4:4 without a
+    /// 4:4:4 decoder).
+    public var regions: Bool
 
     public init(
         host: String,
@@ -82,13 +87,15 @@ public struct ViewerParams: Equatable, Sendable {
         fps: Int = 60,
         kbps: Int = 50_000,
         hevc: Bool = false,
+        preferHevc: Bool = false,
         audio: Bool = true,
         clipboard: Bool = true,
         chroma444: Bool = false,
         displayId: UInt32 = 0,
         cursorInVideo: Bool = false,
         viewport: (width: Int, height: Int)? = nil,
-        screen: (width: Int, height: Int, scale: Int)? = nil
+        screen: (width: Int, height: Int, scale: Int)? = nil,
+        regions: Bool = false
     ) {
         self.host = host
         self.port = port
@@ -98,6 +105,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.fps = fps
         self.kbps = kbps
         self.hevc = hevc
+        self.preferHevc = preferHevc
         self.audio = audio
         self.clipboard = clipboard
         self.chroma444 = chroma444
@@ -105,6 +113,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.cursorInVideo = cursorInVideo
         self.viewport = viewport
         self.screen = screen
+        self.regions = regions
     }
 
     public static func == (lhs: ViewerParams, rhs: ViewerParams) -> Bool {
@@ -116,6 +125,7 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.fps == rhs.fps &&
             lhs.kbps == rhs.kbps &&
             lhs.hevc == rhs.hevc &&
+            lhs.preferHevc == rhs.preferHevc &&
             lhs.audio == rhs.audio &&
             lhs.clipboard == rhs.clipboard &&
             lhs.adbForward == rhs.adbForward &&
@@ -126,7 +136,8 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.viewport?.height == rhs.viewport?.height &&
             lhs.screen?.width == rhs.screen?.width &&
             lhs.screen?.height == rhs.screen?.height &&
-            lhs.screen?.scale == rhs.screen?.scale
+            lhs.screen?.scale == rhs.screen?.scale &&
+            lhs.regions == rhs.regions
     }
 }
 
@@ -139,6 +150,8 @@ public struct ViewerInfo: Equatable, Sendable {
     public var kbps = 0
     public var hevc = false
     public var chroma444 = false
+    /// The host sends region updates (composed by VideoRenderer).
+    public var regions = false
     public var audio = false
     public var clipboard = false
     /// Files copied on either side paste on the other (P.flagFileClip).
@@ -235,7 +248,7 @@ public struct UulanViewerFFI {
     public var mouseMove: (_ handle: OpaquePointer, _ x: UInt16, _ y: UInt16) -> Void
     public var mouseRelative: (_ handle: OpaquePointer, _ dx: Int32, _ dy: Int32) -> Void
     public var mouseButton: (_ handle: OpaquePointer, _ button: UInt8, _ down: Bool, _ x: UInt16, _ y: UInt16, _ atCurrent: Bool) -> Void
-    public var scroll: (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16) -> Void
+    public var scroll: (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16, _ flags: UInt8) -> Void
     public var releaseAll: (_ handle: OpaquePointer) -> Void
     public var clipboard: (_ handle: OpaquePointer, _ text: String) -> Void
     public var clipboardFiles: (_ handle: OpaquePointer, _ clipJson: String) -> Void
@@ -281,7 +294,7 @@ public struct UulanViewerFFI {
         mouseMove: @escaping (_ handle: OpaquePointer, _ x: UInt16, _ y: UInt16) -> Void,
         mouseRelative: @escaping (_ handle: OpaquePointer, _ dx: Int32, _ dy: Int32) -> Void,
         mouseButton: @escaping (_ handle: OpaquePointer, _ button: UInt8, _ down: Bool, _ x: UInt16, _ y: UInt16, _ atCurrent: Bool) -> Void,
-        scroll: @escaping (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16) -> Void,
+        scroll: @escaping (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16, _ flags: UInt8) -> Void,
         releaseAll: @escaping (_ handle: OpaquePointer) -> Void,
         clipboard: @escaping (_ handle: OpaquePointer, _ text: String) -> Void,
         clipboardFiles: @escaping (_ handle: OpaquePointer, _ clipJson: String) -> Void,
@@ -369,7 +382,7 @@ public struct UulanViewerFFI {
             mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
             mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
             mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
-            scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
+            scroll: { h, dx, dy, flags in uulan_net_scroll(h, dx, dy, flags) },
             releaseAll: { h in uulan_net_release_all(h) },
             clipboard: { h, text in uulan_net_clipboard(h, text) },
             clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
@@ -458,7 +471,7 @@ public struct UulanViewerFFI {
         mouseMove: { _, _, _ in },
         mouseRelative: { _, _, _ in },
         mouseButton: { _, _, _, _, _, _ in },
-        scroll: { _, _, _ in },
+        scroll: { _, _, _, _ in },
         releaseAll: { _ in },
         clipboard: { _, _ in },
         clipboardFiles: { _, _ in },
@@ -486,14 +499,12 @@ public final class ViewerSession {
     #if os(macOS)
     /// Panel pixels and effective scale in percent for a macOS display (used for Hello's screen trailer).
     public static func screenInfo(for id: CGDirectDisplayID) -> (width: Int, height: Int, scale: Int)? {
+        // What macOS draws, not the panel's own pixels: in a scaled mode ("looks like 2304x1296" on
+        // a 4K panel) that is 4608x2592, scaled to the panel at the end. A stream of that size goes
+        // the way this Mac's own windows go; one of the panel's size is scaled up first (edges
+        // 20-30 % softer).
         guard let cur = CGDisplayCopyDisplayMode(id), cur.width > 0 else { return nil }
-        // The panel's own pixels: a scaled mode ("looks like 2560x1440" on a 4K panel) renders
-        // at another size and resamples.
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
-        let native = modes.first { $0.ioFlags & 0x0200_0000 != 0 }  // kDisplayModeNativeFlag
-        let (w, h) = native.map { ($0.pixelWidth, $0.pixelHeight) } ?? (cur.pixelWidth, cur.pixelHeight)
-        return (w, h, w * 100 / cur.width)
+        return (cur.pixelWidth, cur.pixelHeight, cur.pixelWidth * 100 / cur.width)
     }
     #endif
 
@@ -564,11 +575,17 @@ public final class ViewerSession {
 
     /// Blocking: TCP connect + Hello/HelloAck + UDP socket. Call `start()` after setting the callbacks.
     public static func connect(_ p: ViewerParams, ffi: UulanViewerFFI = UulanViewerFFI.shared) throws -> ViewerSession {
+        // Region updates bring 4:4:4 without a 4:4:4 decoder (Rust asks again in 4:2:0 if the host
+        // grants 4:4:4 without them).
+        let regions = p.regions && regionUpdatesSupported()
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
-            "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
             "adb_forward": p.adbForward,
+            "prefer_hevc": p.preferHevc,
+            "audio": p.audio, "clipboard": p.clipboard,
+            "chroma_444": p.chroma444 && (regions || p.hevc && hevc444Supported()),
+            "regions": regions, "decodes_444": hevc444Supported(),
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
         if let v = p.viewport, v.width > 0, v.height > 0 {
@@ -606,6 +623,7 @@ public final class ViewerSession {
         info.kbps = int("kbps")
         info.hevc = bool("hevc")
         info.chroma444 = bool("chroma_444")
+        info.regions = bool("regions")
         info.audio = bool("audio")
         info.clipboard = bool("clipboard")
         info.fileClip = bool("file_clip")
@@ -716,8 +734,12 @@ public final class ViewerSession {
         ffi.mouseButton(h, b, down, x, y, atCurrent)
     }
 
-    /// 1/120 notch units; dy > 0 scrolls up, dx > 0 scrolls right.
-    public func scroll(dx: Int16, dy: Int16) { ffi.scroll(h, dx, dy) }
+    /// 1/120 notch units; dy > 0 scrolls up, dx > 0 scrolls right. `precise`: continuous
+    /// scrolling (trackpad, touch), which the host passes on without smoothing it again.
+    /// `coasting`: what a trackpad goes on with after the fingers have left it.
+    public func scroll(dx: Int16, dy: Int16, precise: Bool, coasting: Bool = false) {
+        ffi.scroll(h, dx, dy, precise ? (coasting ? P.scrollPrecise | P.scrollCoasting : P.scrollPrecise) : 0)
+    }
 
     public func releaseAll() { ffi.releaseAll(h) }
 

@@ -70,9 +70,10 @@ impl Host for WinHost {
             }
         }
         // No monitor of its own (off and dropped off, or unplugged): a virtual one the size of
-        // the viewer's screen (vdisplay.rs).
+        // the viewer's screen (vdisplay.rs), unless another program keeps one for that.
         let mut virtual_display = None;
-        if all.iter().all(|d| d.virt) || super::vdisplay::forced() {
+        let none = all.iter().all(|d| d.virt) && (all.is_empty() || !super::vdisplay::other_is_on());
+        if none || super::vdisplay::forced() {
             match super::vdisplay::acquire(want) {
                 Ok(h) => {
                     virtual_display = Some(h);
@@ -82,7 +83,7 @@ impl Host for WinHost {
             }
         }
         let chosen = match &virtual_display {
-            Some(_) => all.iter().find(|d| d.virt).cloned(),
+            Some(h) => all.iter().find(|d| d.target == h.target).cloned(),
             None => None,
         }
         .or_else(|| displays::choose(&all, req.display_id));
@@ -101,6 +102,7 @@ impl Host for WinHost {
             video: Mutex::new(None),
             virtual_display: Mutex::new(virtual_display),
             awake: Mutex::new(awake),
+            pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
         }))
     }
 }
@@ -138,6 +140,8 @@ struct WinSession {
     virtual_display: Mutex<Option<super::vdisplay::Hold>>,
     /// Keeps the monitors and the PC on, let go when it stops.
     awake: Mutex<Option<super::power::Awake>>,
+    /// Keeps a PC without a mouse showing its pointer, let go when it stops.
+    pointer: Mutex<Option<super::mouse::Pointer>>,
 }
 
 impl HostSession for WinSession {
@@ -243,6 +247,7 @@ impl HostSession for WinSession {
         }
         drop(self.virtual_display.lock().unwrap().take());
         drop(self.awake.lock().unwrap().take());
+        drop(self.pointer.lock().unwrap().take());
     }
 }
 
@@ -255,8 +260,8 @@ impl Input for WinInput {
     fn button(&self, b: u8, down: bool, x: u16, y: u16, at_current: bool) {
         self.0.button(b, down, x, y, at_current);
     }
-    fn scroll(&self, dx: i16, dy: i16) {
-        self.0.scroll(dx, dy);
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        self.0.scroll(dx, dy, kind);
     }
     fn mouse_move(&self, x: u16, y: u16) {
         self.0.mouse_move(x, y);
@@ -357,6 +362,10 @@ impl Privacy for WinPrivacy {
         if let Some(o) = &self.overlay {
             o.set_image(image);
         }
+    }
+
+    fn dark_gathers_windows(&self) -> bool {
+        true
     }
 
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> Result<()> {
@@ -496,6 +505,7 @@ impl Video for WinVideo {
             superseded: d[1] as u32,
             encoded: d[2] as u32,
             keyframes: d[3] as u32,
+            whole: None,
             dropped: 0,
             desktop: Some(d[5] as u32),
             enc_queue: c.enc_queue.lock().unwrap().take(),
@@ -520,7 +530,8 @@ struct Setup<'a> {
 }
 
 impl Setup<'_> {
-    /// Opens capture and an encoder for `display`. `rate`: frame rate and bitrate to use, None
+    /// Opens capture and an encoder for `display`, at most at the resolution the viewer asked for;
+    /// the virtual monitor, made for the viewer's screen, at its own size. `rate`: frame rate and bitrate to use, None
     /// for the session's starting ones.
     fn open(&self, display: &Display, viewport: Option<(u32, u32)>, rate: Option<(u32, u32)>) -> Result<Pipeline> {
         let t0 = Instant::now();
@@ -528,14 +539,19 @@ impl Setup<'_> {
         cap.cursor_in_video = self.spec.cursor_in_video;
         let t1 = Instant::now();
         let mut software = cap.software;
+        let req = if display.virt { (0, 0) } else { self.spec.req };
+        let hevc = self.spec.hevc && !(self.spec.hevc_optional && super::encoder::slow_hevc(&cap.device, cap.vendor));
+        if hevc != self.spec.hevc {
+            log("automatic codec: H.264, this Intel GPU encodes HEVC on the units that draw the desktop");
+        }
         loop {
-            let base = base_size(cap.native, self.spec.req, self.spec.hevc, software);
+            let base = base_size(cap.native, req, hevc, software);
             let size = window_size(cap.native, base, viewport, 0);
             let (fps, kbps) = match rate {
                 Some((fps, kbps)) => (fps, effective_kbps(kbps, base, size)),
                 None => (self.spec.rates)(base, size),
             };
-            let mut want_444 = self.spec.hevc && self.spec.chroma_444;
+            let mut want_444 = hevc && self.spec.chroma_444;
             if want_444 && !cap.can_output(DXGI_FORMAT_AYUV, size) {
                 log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
                 want_444 = false;
@@ -547,7 +563,7 @@ impl Setup<'_> {
                 size.1,
                 fps,
                 kbps,
-                self.spec.hevc,
+                hevc,
                 want_444,
                 software,
                 self.next_id.clone(),
@@ -555,7 +571,7 @@ impl Setup<'_> {
                 self.ctl.enc_stats.clone(),
             )?;
             // No hardware encoder opened and the CPU took over: at about 1080p, not the full size.
-            if enc.software && !software && base_size(cap.native, self.spec.req, self.spec.hevc, true) != base {
+            if enc.software && !software && base_size(cap.native, req, hevc, true) != base {
                 drop(enc);
                 software = true;
                 continue;
@@ -815,6 +831,7 @@ fn video_loop(
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
             } else {
+                let started = Instant::now();
                 // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
                 let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
                 let tex = match converted {
@@ -883,8 +900,11 @@ fn video_loop(
                 ctl.captured.fetch_add(1, Relaxed);
                 pending = None;
                 pending_blocked = false;
+                // Counted from the start of this picture: from its end, an encoder that works on
+                // this thread (the software one) added its own time to every interval, and the
+                // stream ran well below both the target rate and what the encoder could do.
                 let slack = (interval / 8).min(Duration::from_millis(2));
-                next_due = Instant::now() + interval - slack;
+                next_due = started + interval - slack;
             }
         }
     }

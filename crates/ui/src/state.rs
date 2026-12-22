@@ -578,7 +578,7 @@ impl AppState {
             "允许被控：{}，端口 {}\n控制设置：{:?} {} fps {:?} {:?} 4:4:4={}\n",
             if self.host_on { "开" } else { "关" },
             self.cfg.host.port,
-            v.resolution,
+            v.max_resolution,
             v.fps,
             v.quality,
             v.codec,
@@ -610,12 +610,14 @@ impl AppState {
             return;
         }
         let native = self.native_size(Some(&(addr.clone(), port)));
+        let host_os = self.found_for(&addr, port).map(|f| f.os);
         let req = SessionRequest {
             addr,
             port,
             password: password.to_string(),
             display_id: self.display_id,
             native,
+            host_os,
             settings: self.cfg.settings.clone(),
             adb_forward,
             hevc_available: self.hevc.unwrap_or(true),

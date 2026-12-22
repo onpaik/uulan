@@ -6,6 +6,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Environment
@@ -48,6 +50,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.Inet4Address
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -72,7 +75,7 @@ data class ActiveSessionState(
     /** 熄屏: the host's displays are dark. */
     val displaysOff: Boolean = false,
     val privacySupported: Boolean = true,
-    /** 超级屏: the index into SessionEngine.superScreenLabels that is on, or -1. */
+    /** 超级屏: the index (see SessionEngine.superScreens) that is on, or -1. */
     val superScreen: Int = -1,
     val gameMode: Boolean = false,
     val combos: List<RemoteCombo> = emptyList(),
@@ -189,21 +192,73 @@ class SessionEngine private constructor(context: Context) {
             val lock = runCatching { wifi?.createMulticastLock("uulan:discover") }.getOrNull()
             runCatching { lock?.acquire() }
             try {
-                val savedArr = JSONArray().apply {
+                val savedList = JSONArray().apply {
                     _state.value.config.hosts.forEach { h ->
                         put(JSONObject().apply {
                             put("addr", h.addr)
                             put("port", h.port)
                         })
                     }
-                }.toString()
-                val raw = runCatching { UulanNative.discover(0, savedArr, 800) }.getOrDefault("[]")
+                    lanProbeAddresses(wifi).forEach { addr ->
+                        put(JSONObject().apply {
+                            put("addr", addr)
+                            put("port", 0)
+                        })
+                    }
+                }
+                val raw = runCatching { UulanNative.discover(0, savedList.toString(), 1000) }.getOrDefault("[]")
                 val list = DiscoveredHost.listFromJson(raw)
                 _state.update { it.copy(discovered = list, discovering = false) }
             } finally {
                 runCatching { if (lock?.isHeld == true) lock.release() }
             }
         }
+    }
+
+    /**
+     * Collects subnet broadcast and /24 unicast addresses for active non-VPN Wi-Fi/Ethernet
+     * interfaces. On Android 11+ with a VPN (e.g. Tailscale) active, getifaddrs() is restricted
+     * and limited broadcasts go into tun0, while direct LAN subnet probes still reach wlan0.
+     */
+    @Suppress("DEPRECATION")
+    private fun lanProbeAddresses(wifi: WifiManager?): Set<String> {
+        val out = linkedSetOf<String>()
+        fun addSubnet(ip: Int, prefix: Int) {
+            val o0 = (ip ushr 24) and 0xFF
+            val o1 = (ip ushr 16) and 0xFF
+            if (o0 == 127 || (o0 == 169 && o1 == 254)) return
+            fun fmt(v: Int) = "${(v ushr 24) and 0xFF}.${(v ushr 16) and 0xFF}.${(v ushr 8) and 0xFF}.${v and 0xFF}"
+            out.add(fmt(ip or (-1 shl (32 - prefix)).inv()))
+            if (o0 == 10 || (o0 == 172 && o1 in 16..31) || (o0 == 192 && o1 == 168)) {
+                val net24 = ip and 0xFFFFFF00.toInt()
+                val self = ip and 0xFF
+                for (h in 1..254) if (h != self) out.add(fmt(net24 or h))
+            }
+        }
+
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        cm?.allNetworks?.forEach { net ->
+            val caps = cm.getNetworkCapabilities(net) ?: return@forEach
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@forEach
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            ) return@forEach
+            cm.getLinkProperties(net)?.linkAddresses?.forEach { la ->
+                val addr = la.address as? Inet4Address ?: return@forEach
+                if (la.prefixLength !in 1..30) return@forEach
+                val b = addr.address
+                val ip = ((b[0].toInt() and 0xFF) shl 24) or ((b[1].toInt() and 0xFF) shl 16) or
+                    ((b[2].toInt() and 0xFF) shl 8) or (b[3].toInt() and 0xFF)
+                addSubnet(ip, la.prefixLength)
+            }
+        }
+        if (out.isEmpty()) {
+            val le = runCatching { wifi?.connectionInfo?.ipAddress ?: 0 }.getOrDefault(0)
+            if (le != 0) {
+                addSubnet(Integer.reverseBytes(le), 24)
+            }
+        }
+        return out
     }
 
     fun hevcAvailable(): Boolean =
@@ -1167,9 +1222,11 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
-    fun sendScroll(dx: Int, dy: Int) {
+    /** 1/120 notch units. [precise]: continuous scrolling (a finger drag, a touchpad), which the
+     *  host passes on without smoothing it again; false for whole mouse-wheel notches. */
+    fun sendScroll(dx: Int, dy: Int, precise: Boolean) {
         val h = handleRef.get()
-        if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netScroll(h, dx, dy)
+        if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netScroll(h, dx, dy, precise)
     }
 
     fun releaseAllInput() {
@@ -1199,13 +1256,14 @@ class SessionEngine private constructor(context: Context) {
         UulanNative.netPrivacyMode(h, if (sess.displaysOff) UulanNative.PRIVACY_MODE_OFF else UulanNative.PRIVACY_MODE_DISPLAYS_OFF)
     }
 
-    /** 超级屏's sizes, from the shared Rust list (the first: this phone's own screen). */
-    val superScreenLabels: List<String> by lazy {
+    /** 超级屏's sizes for this host, from the shared Rust list: index there and label (the first: this phone's own screen). */
+    fun superScreens(hostOs: Int): List<IndexedValue<String>> = superScreensByOs.getOrPut(hostOs) {
         runCatching {
-            val arr = org.json.JSONArray(UulanNative.superScreens())
-            List(arr.length()) { arr.getJSONObject(it).optString("label") }
+            val arr = org.json.JSONArray(UulanNative.superScreens(hostOs))
+            List(arr.length()) { arr.getJSONObject(it).run { IndexedValue(getInt("index"), optString("label")) } }
         }.getOrDefault(emptyList())
     }
+    private val superScreensByOs = mutableMapOf<Int, List<IndexedValue<String>>>()
 
     /** 超级屏: the host's displays dark, with a virtual monitor of size [index] (again: off). */
     fun pickSuperScreen(index: Int) {

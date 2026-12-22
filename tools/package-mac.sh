@@ -4,22 +4,48 @@
 #   tools/package-mac.sh                              build (release), package, sign
 #   tools/package-mac.sh --no-build                   package what target/release already has
 #   tools/package-mac.sh --target x86_64-apple-darwin 交叉编译并打包指定架构
+#   tools/package-mac.sh --intel      for Intel Macs, as dist/intel/uulan.app (also with --no-build).
+#                                     Needs `rustup target add x86_64-apple-darwin`.
+#
+# macOS ties the Screen Recording / Accessibility grants to the bundle id and the signing
+# certificate. Releases are signed with uulan's own certificate ("uulan Release Signing", the
+# MACOS_SIGN_P12 repository secret), so a build signed with it here, under the same bundle id,
+# shares the released app's grants: allowed once, kept by every release and dev build.
+#
+# Signing, the first that is there:
+#   $UULAN_SIGN_ID (identity name or SHA-1; CI sets it after importing the secret)
+#   $UULAN_SIGN_P12, by default local/signing/uulan-signing.p12 (the same certificate; password
+#     in p12-password next to it), imported into a keychain of its own under target/ (not the
+#     login keychain, and not added to the keychain search list)
+#   the first "Apple Development" or "Developer ID Application" identity in the keychain
+#   ad-hoc: changes with every build, so the app has to be allowed again after each one
+# $UULAN_BUNDLE_ID overrides the bundle id (io.github.jizizr.uulan).
 set -eu
 ROOT=${0:A:h:h}
 DIST=$ROOT/dist
-APP=$DIST/uulan.app
 cd $ROOT
 
 NO_BUILD=0
+INTEL=0
 TARGET=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --intel) INTEL=1; shift ;;
     --no-build) NO_BUILD=1; shift ;;
     --target) TARGET="${2:?missing target triple}"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
+if [[ $INTEL -eq 1 ]]; then
+  DIST=$ROOT/dist/intel
+  if [[ -n $TARGET && $TARGET != x86_64-apple-darwin ]]; then
+    echo "--intel 与目标架构 $TARGET 冲突" >&2
+    exit 1
+  fi
+  TARGET=x86_64-apple-darwin
+fi
+APP=$DIST/uulan.app
 if [[ -n $TARGET ]]; then
   BIN=$ROOT/target/$TARGET/release/uulan
 else
@@ -54,9 +80,6 @@ rm -rf $tmp
 mkdir -p $tmp/Contents/MacOS $tmp/Contents/Resources
 cp $BIN $tmp/Contents/MacOS/uulan
 cp client/macos/AppIcon.icns $tmp/Contents/Resources/
-# 开机启动 (SMAppService.agent): starts the app in the menu bar at login.
-mkdir -p $tmp/Contents/Library/LaunchAgents
-cp client/macos/login.plist $tmp/Contents/Library/LaunchAgents/io.github.jizizr.uulan.login.plist
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" -e "s/@MIN_OS@/$min_os/" client/macos/Info.plist > $tmp/Contents/Info.plist
 printf 'APPL????' > $tmp/Contents/PkgInfo
 if [[ -n ${UULAN_BUNDLE_ID:-} ]]; then
@@ -118,7 +141,7 @@ else
   mv $tmp $APP
 fi
 cp $BIN $DIST/.uulan.tmp && mv -f $DIST/.uulan.tmp $DIST/uulan
-echo "dist/uulan.app $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"
+echo "${APP#$ROOT/} $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"
 if [[ -n $running ]]; then
   echo "uulan (pid ${running% }) still runs the previous build: quit and reopen it to use this one"
 fi

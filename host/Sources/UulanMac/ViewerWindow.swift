@@ -303,7 +303,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         self.restoredFrame = placement?.rect
         self.startZoomed = placement?.zoomed ?? false
 
-        renderer = VideoRenderer(hevc: info.hevc, chroma444: info.chroma444) { [weak session] in session?.requestKeyframeThrottled() }
+        renderer = VideoRenderer(hevc: info.hevc, chroma444: info.chroma444, regions: info.regions ? RegionParser.rust() : nil) {
+            [weak session] in session?.requestKeyframeThrottled()
+        }
         view = ViewerView(videoLayer: renderer.layer)
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
@@ -405,7 +407,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         lastStats = (Clock.nowUs(), 0, 0)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
         scheduleViewport(delay: 0.05)
-        let codec = ViewerCodecLabel.label(hevc: session.info.hevc, chroma444: session.info.chroma444)
+        let codec = ViewerCodecLabel.label(hevc: session.info.hevc, chroma444: session.info.chroma444, regions: session.info.regions)
         log("viewer: connected to \(session.info.hostName) (\(session.info.osName)) \(session.info.width)x\(session.info.height) " +
             "@ \(session.info.fps) fps, \(session.info.kbps / 1000) Mbit/s, \(codec)")
     }
@@ -783,7 +785,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func attachNewSession(_ next: ViewerSession) {
         session = next
         let info = next.info
-        renderer.reset(hevc: info.hevc, chroma444: info.chroma444) { [weak next] in next?.requestKeyframeThrottled() }
+        renderer.reset(hevc: info.hevc, chroma444: info.chroma444, regions: info.regions ? RegionParser.rust() : nil) {
+            [weak next] in next?.requestKeyframeThrottled()
+        }
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
         if !isFullscreen {
@@ -802,7 +806,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         scheduleViewport(delay: 0.05)
         if !visible { next.visibility(false) }
         if gameMode && window.isKeyWindow && !menuOpen { lockMouse() }
-        let codec = ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444)
+        let codec = ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444, regions: info.regions)
         log("viewer: reconnected to \(info.hostName) (\(info.osName)) \(info.width)x\(info.height) " +
             "@ \(info.fps) fps, \(info.kbps / 1000) Mbit/s, \(codec)")
     }
@@ -1283,7 +1287,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         let iy = Int16(clamping: Int(scrollAcc.y.rounded(.towardZero)))
         scrollAcc.x -= Double(ix)
         scrollAcc.y -= Double(iy)
-        if ix != 0 || iy != 0 { session.scroll(dx: ix, dy: iy) }
+        if ix != 0 || iy != 0 {
+            session.scroll(dx: ix, dy: iy, precise: e.hasPreciseScrollingDeltas, coasting: !e.momentumPhase.isEmpty)
+        }
     }
 
     // MARK: window & chrome
@@ -1356,6 +1362,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             height: h,
             hevc: session.info.hevc,
             chroma444: session.info.chroma444,
+            regions: session.info.regions,
             fps: fps,
             rttUs: st.rttUs,
             mbps: mbps

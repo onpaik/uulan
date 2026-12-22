@@ -66,8 +66,12 @@ final class HostSessionAdapter {
     let id: UInt64
     let token: UInt32
     let peer: String
+    /// The display the session is for (超级屏 streams another meanwhile).
     let displayID: CGDirectDisplayID
     let displayName: String
+    /// The viewer's screen (pixels, scale %) and frame rate: what a virtual display for it is like.
+    private let viewerScreen: (Int, Int, Int)?
+    private let viewerFps: Int
     /// Swift's clock (Clock.nowUs) minus the engine's: timestamps sent to Rust drop it.
     private let clockOffset: UInt64
 
@@ -85,12 +89,15 @@ final class HostSessionAdapter {
     private var output: VideoEncoder.Output?
     private var hasDownscaler = false
     private var hevc = false
-    /// HEVC region updates (RegionEncoder) instead of plain video.
+    /// Region updates (RegionEncoder) instead of plain video.
     private var regions = false
     private var chroma444 = false
     private var cursorInVideo = false
     private var nativeW = 0, nativeH = 0, widthPts = 0
-    private var curW = 0, curH = 0, curFps = 0
+    private var curW = 0, curH = 0, curFps = 0, curKbps = 0
+    /// Held while the encoder is replaced (`resize`, `moveVideo`), outside `lock`.
+    private let replacing = NSLock()
+    private var superScreen: SuperScreen?
     private var audioOn = false
 
     // input, pointer, pasteboard
@@ -110,12 +117,14 @@ final class HostSessionAdapter {
 
     private static let macPasteLimit: UInt64 = 1 << 30
 
-    init(id: UInt64, token: UInt32, peer: String, display: DisplayInfo) {
+    init(id: UInt64, token: UInt32, peer: String, display: DisplayInfo, viewerScreen: (Int, Int, Int)?, viewerFps: Int) {
         self.id = id
         self.token = token
         self.peer = peer
         self.displayID = display.id
         self.displayName = display.name
+        self.viewerScreen = viewerScreen
+        self.viewerFps = viewerFps
         clockOffset = Clock.nowUs() &- uulan_hs_now_us()
     }
 
@@ -161,9 +170,9 @@ final class HostSessionAdapter {
         if stopped { lock.unlock(); return }
         stopped = true
         let cap = capture, enc = encoder, inj = input, cm = cursor, cb = clipboard, aw = awdl, ka = awake
-        let virtual = holdsVirtualScreen, obs = lockObservers
+        let virtual = holdsVirtualScreen, obs = lockObservers, gathered = superScreen
         capture = nil; encoder = nil; input = nil; cursor = nil; clipboard = nil; awdl = nil; awake = nil
-        holdsVirtualScreen = false; lockObservers = []
+        holdsVirtualScreen = false; lockObservers = []; superScreen = nil
         lock.unlock()
         for o in obs { DistributedNotificationCenter.default().removeObserver(o) }
         cm?.stop()
@@ -176,6 +185,7 @@ final class HostSessionAdapter {
         inj?.releaseAll()
         aw?.release()
         ka?.release()
+        gathered?.end()
         if virtual { VirtualScreen.release() }
     }
 
@@ -196,7 +206,7 @@ final class HostSessionAdapter {
         let id = self.id
         let (pw, ph) = displayPixelSize(display.displayID)
         var plan = [UInt32](repeating: 0, count: 6)
-        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), &plan) else {
+        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), VirtualScreen.spec(of: display.displayID) != nil, &plan) else {
             throw HostError.capture("session stopped during startup")
         }
         let (baseW, baseH) = (Int(plan[0]), Int(plan[1]))
@@ -210,10 +220,10 @@ final class HostSessionAdapter {
                 uulan_hs_frame(id, b.baseAddress, b.count, key, conv(cap), conv(encDone), fid)
             }
         }
-        let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: hevc && want444,
-                                  regions: hevc && regions != 0, firstFrameId: 1, output: output)
-        let actual444 = enc.chroma444
-        let regionsOn = enc is RegionEncoder
+        var enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: want444,
+                                  regions: regions != 0, firstFrameId: 1, output: output)
+        var actual444 = enc.chroma444
+        var regionsOn = enc is RegionEncoder
         sink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: 0.4)
 
@@ -245,8 +255,21 @@ final class HostSessionAdapter {
         do {
             try cap.start(display: display, width: baseW, height: baseH, fps: fps, showCursor: cursorInVideo,
                           audio: audio, chroma444: actual444)
+            if regionsOn && actual444 && cap.pixelFormat == kCVPixelFormatType_32BGRA {
+                // No planar samples for comparison. Keep the normal BGRA
+                // path and acknowledge plain video before accepting any frames.
+                sink.set(nil)
+                enc.invalidate()
+                enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: true,
+                                      regions: false, firstFrameId: 1, output: output)
+                actual444 = enc.chroma444
+                regionsOn = false
+                sink.set(enc)
+                cap.reemitLastFrameIfIdle()
+            }
         } catch {
             sink.set(nil)
+            cap.stop()
             enc.invalidate()
             throw error
         }
@@ -264,7 +287,7 @@ final class HostSessionAdapter {
             self.cursorInVideo = cursorInVideo
             self.hasDownscaler = scaler != nil
             nativeW = pw; nativeH = ph; widthPts = display.width
-            curW = w; curH = h; curFps = fps
+            curW = w; curH = h; curFps = fps; curKbps = kbps
         }
         lock.unlock()
         if late {
@@ -273,10 +296,10 @@ final class HostSessionAdapter {
             enc.invalidate()
             throw HostError.capture("session stopped during startup")
         }
-        if (w, h) != (baseW, baseH) && sckScales(cap) {
+        if (w, h) != (baseW, baseH) && captureScales(cap) {
             cap.updateSize(width: w, height: h)
         }
-        let codec = hevc ? (regionsOn ? "HEVC regions" : actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
+        let codec = (hevc ? "HEVC" : "H.264") + (actual444 ? " 4:4:4" : "") + (regionsOn ? " regions" : "")
         return [
             "native": [pw, ph], "base": [baseW, baseH], "size": [w, h],
             "hevc": hevc, "chroma_444": actual444, "regions": regionsOn,
@@ -292,10 +315,12 @@ final class HostSessionAdapter {
         var enc: FrameEncoder?
         if regions {
             do {
-                enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, firstFrameId: firstFrameId,
+                enc = try RegionEncoder(id: id, width: w, height: h, fps: fps, bitrateKbps: kbps, hevc: hevc, chroma444: chroma444,
+                                        firstFrameId: firstFrameId,
                                         engineUs: { $0 > offset ? $0 - offset : 0 })
-            } catch {
-                log("HEVC regions unavailable (\(error)), plain HEVC instead")
+            } catch where firstFrameId == 1 || !chroma444 {
+                // Later on a 4:4:4 viewer expects these pictures, not plain 4:4:4 ones.
+                log("region updates unavailable (\(error)), plain video instead")
             }
         }
         let e = try enc ?? VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: kbps, hevc: hevc, chroma444: chroma444,
@@ -305,7 +330,7 @@ final class HostSessionAdapter {
     }
 
     /// Whether WindowServer scales the capture to the stream size (rather than the sink).
-    private func sckScales(_ cap: ScreenCapture) -> Bool {
+    private func captureScales(_ cap: ScreenCapture) -> Bool {
         Downscaler.fastScale || chroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 
@@ -322,7 +347,7 @@ final class HostSessionAdapter {
         lock.lock()
         let cap = capture, enc = encoder
         let fpsChanged = fps != curFps
-        curFps = fps
+        curFps = fps; curKbps = kbps
         lock.unlock()
         if fpsChanged { cap?.updateFps(fps) }
         enc?.updateRate(fps: fps, bitrateKbps: kbps)
@@ -331,6 +356,8 @@ final class HostSessionAdapter {
     /// A new encoder at `w`×`h`, frame ids going on; the engine hears (uulan_hs_announce) before
     /// its first frame can be sent.
     func resize(width w: Int, height h: Int, fps: Int, kbps: Int) throws {
+        replacing.lock()
+        defer { replacing.unlock() }
         lock.lock()
         let old = self.encoder, cap = self.capture, output = self.output, hevc = self.hevc, want444 = self.chroma444
         let regions = self.regions
@@ -347,16 +374,57 @@ final class HostSessionAdapter {
         lock.lock()
         if stopped { lock.unlock(); enc.invalidate(); return }
         encoder = enc
+        // (4:2:0 tries region updates again at the next size.)
+        if enc.chroma444 { self.regions = enc is RegionEncoder }
         chroma444 = enc.chroma444
-        curW = w; curH = h; curFps = fps
+        curW = w; curH = h; curFps = fps; curKbps = kbps
         lock.unlock()
         uulan_hs_announce(id, firstId, enc.chroma444)
-        if sckScales(cap) {
+        cap.updateFps(fps)
+        if captureScales(cap) {
             cap.updateSize(width: w, height: h)
         }
         sink.set(enc)
         // 静态/锁屏画面下重推最近一帧，确保重建编码器后立即产出新分辨率关键帧，避免停滞在 0 fps
         cap.reemitLastFrameIfIdle()
+    }
+
+    /// The (paused) capture goes on with `display`: a new encoder at its full size, frame ids going
+    /// on; the engine hears (uulan_hs_switched) before its first frame, and fits the size to the
+    /// viewer's window next.
+    private func moveVideo(to display: CGDirectDisplayID) throws {
+        replacing.lock()
+        defer { replacing.unlock() }
+        lock.lock()
+        let old = self.encoder, cap = self.capture, output = self.output, hevc = self.hevc, want444 = self.chroma444
+        let regions = self.regions, fps = curFps, kbps = curKbps
+        lock.unlock()
+        guard let old, let cap, let output else { throw HostError.capture("no video to move") }
+        let id = self.id
+        let (pw, ph) = displayPixelSize(display)
+        var plan = [UInt32](repeating: 0, count: 6)
+        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), VirtualScreen.spec(of: display) != nil, &plan) else { throw HostError.capture("the session is over") }
+        let (w, h) = (Int(plan[0]), Int(plan[1]))
+        sink.set(nil)
+        old.invalidate()
+        let firstId = old.nextId
+        let enc = try makeEncoder(width: w, height: h, fps: fps, kbps: kbps, hevc: hevc, chroma444: want444,
+                                  regions: regions, firstFrameId: firstId, output: output)
+        let inj = InputInjector(displayID: display, scrollScale: 0.4)
+        lock.lock()
+        if stopped { lock.unlock(); enc.invalidate(); throw HostError.capture("the session is over") }
+        let before = input
+        encoder = enc
+        input = inj
+        if enc.chroma444 { self.regions = enc is RegionEncoder }
+        chroma444 = enc.chroma444
+        nativeW = pw; nativeH = ph; widthPts = Int(CGDisplayBounds(display).width)
+        curW = w; curH = h
+        lock.unlock()
+        before?.releaseAll()
+        uulan_hs_switched(id, firstId, UInt32(pw), UInt32(ph), UInt32(w), UInt32(h), enc.chroma444)
+        sink.set(enc)
+        try cap.resume(on: display, width: w, height: h, fps: fps)
     }
 
     func requestKeyframe() {
@@ -368,14 +436,16 @@ final class HostSessionAdapter {
     }
 
     /// captured, encoded, superseded, dropped, keyframes, then waiting for the encoder, in the
-    /// encoder and the capture delay (count, sum, avg, p95, max each).
+    /// encoder and the capture delay (count, sum, avg, p95, max each), then how often the screen
+    /// changed plus one (0: the capture can't tell).
     func stats() -> [UInt64] {
         lock.lock()
         let enc = encoder, cap = capture
         lock.unlock()
-        var a = [UInt64](repeating: 0, count: 20)
+        var a = [UInt64](repeating: 0, count: 21)
         if let c = cap?.takeIntervalStats() {
             a[0] = UInt64(c.frames)
+            a[20] = c.desktop.map { UInt64($0) + 1 } ?? 0
             a[15] = UInt64(c.frames); a[16] = c.delaySumUs; a[17] = c.delayAvgUs; a[18] = c.delayP95Us; a[19] = c.delayMaxUs
         }
         if let e = enc?.takeIntervalStats() {
@@ -717,6 +787,55 @@ final class HostSessionAdapter {
             return ps.isDark
         }
     }
+
+    /// 超级屏: the real displays dark, all windows on one virtual display `size` big (pixels, scale
+    /// %; 0 × 0: the viewer's screen), streamed instead. A Mac without a display streams a virtual
+    /// one already and keeps it. When it throws everything is as before.
+    func startSuperScreen(_ size: (Int, Int, Int)) throws {
+        lock.lock()
+        let cap = capture, has = holdsVirtualScreen || superScreen != nil
+        lock.unlock()
+        if has { return }
+        guard let cap else { throw HostError.capture("no video to move") }
+        // Dark first: nothing of the change shows here.
+        guard setDark(true) else { throw HostError.capture("the displays did not go dark") }
+        let spec = VirtualScreen.spec(screen: size.0 > 0 && size.1 > 0 ? size : viewerScreen, reqW: 0, reqH: 0, fps: viewerFps)
+        cap.pause()
+        do {
+            let s = try SuperScreen(spec)
+            lock.lock()
+            let late = stopped
+            if !late { superScreen = s }
+            lock.unlock()
+            guard !late else { s.end(); throw HostError.capture("the session is over") }
+            try moveVideo(to: s.id)
+        } catch {
+            endSuperScreen(stream: true)
+            _ = setDark(false)
+            throw error
+        }
+    }
+
+    /// The displays back as they were, and (`stream`: the session goes on) the video on the
+    /// session's own again.
+    func endSuperScreen(stream: Bool) {
+        lock.lock()
+        let s = superScreen, cap = capture
+        superScreen = nil
+        lock.unlock()
+        // (A failed start has paused the capture, too.)
+        guard s != nil || cap?.isPaused == true else { return }
+        cap?.pause()
+        s?.end()
+        guard stream, cap != nil else { return }
+        do {
+            let home = CGDisplayIsActive(displayID) != 0 ? displayID : CGMainDisplayID()
+            try moveVideo(to: home)
+        } catch {
+            log("super screen: the session's display could not be streamed again: \(error)")
+            uulan_hs_fail(id, "super screen off: \(error)", ViewerReason.forError(error, when: "恢复显示器时"), true)
+        }
+    }
 }
 
 // MARK: - C interface (Rust → Swift)
@@ -764,7 +883,8 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
         log("failed to start: no display (online \(DisplayWake.onlineDisplays().count))")
         return jsonCString(["error": ViewerReason.noDisplay, "status": 3])
     }
-    let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: chosen)
+    let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: chosen,
+                               viewerScreen: sw > 0 && sh > 0 ? (Int(sw), Int(sh), Int(sc)) : nil, viewerFps: Int(fps))
     s.begin(fd: fd, holdsVirtual: virtualId != nil)
     sessionsLock.lock(); sessions[id] = s; sessionsLock.unlock()
     return jsonCString(["display_id": Int(chosen.id), "name": chosen.name])
@@ -833,7 +953,9 @@ public func ls_hs_button(_ id: UInt64, _ button: UInt8, _ down: Bool, _ x: UInt1
 }
 
 @_cdecl("ls_hs_scroll")
-public func ls_hs_scroll(_ id: UInt64, _ dx: Int16, _ dy: Int16) { session(id)?.injector?.scroll(dx: dx, dy: dy) }
+public func ls_hs_scroll(_ id: UInt64, _ dx: Int16, _ dy: Int16, _ precise: Bool) {
+    session(id)?.injector?.scroll(dx: dx, dy: dy, precise: precise)
+}
 
 @_cdecl("ls_hs_move")
 public func ls_hs_move(_ id: UInt64, _ x: UInt16, _ y: UInt16) { session(id)?.injector?.mouseMove(x: x, y: y) }
@@ -931,6 +1053,23 @@ public func ls_hs_privacy_dark(_ id: UInt64, _ on: Bool) -> Bool {
     let dark = s.setDark(on)
     return on ? dark : !dark
 }
+
+/// 超级屏 on a virtual display `w`×`h` at `scale` % (0 × 0: the viewer's screen). Blocks until it is
+/// streamed. JSON {} or {error, viewer}.
+@_cdecl("ls_hs_super_screen")
+public func ls_hs_super_screen(_ id: UInt64, _ w: UInt16, _ h: UInt16, _ scale: UInt16) -> UnsafeMutablePointer<CChar>? {
+    guard let s = session(id) else { return jsonCString(["error": "the session is over", "viewer": ViewerReason.replaced]) }
+    do {
+        try s.startSuperScreen((Int(w), Int(h), Int(scale)))
+        return jsonCString([:])
+    } catch {
+        return errorJSON(error, when: "开启超级屏时")
+    }
+}
+
+/// 超级屏 off (if it is on). `stream`: the session goes on, on its own display again.
+@_cdecl("ls_hs_super_screen_off")
+public func ls_hs_super_screen_off(_ id: UInt64, _ stream: Bool) { session(id)?.endSuperScreen(stream: stream) }
 
 enum HostError: Error, CustomStringConvertible {
     case socket(String)

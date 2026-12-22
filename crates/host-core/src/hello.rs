@@ -10,6 +10,8 @@ pub struct Hello {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
+    /// With `hevc`: H.264 does as well, where this host's GPU is faster with it.
+    pub hevc_optional: bool,
     pub flags: u8,
     pub display_id: u32,
     pub password: Vec<u8>,
@@ -17,8 +19,8 @@ pub struct Hello {
     pub viewport: Option<(u32, u32)>,
     /// Trailer: the screen the viewer shows the session on (pixels, scale in percent).
     pub screen: Option<(u16, u16, u16)>,
-    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`).
-    /// The HelloAck then ends with the ones granted.
+    /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`, `CAP_444`,
+    /// `CAP_H264_TOO`). The HelloAck then ends with the ones granted.
     pub stream: Option<u32>,
 }
 
@@ -55,7 +57,8 @@ impl Hello {
             req: (w as u32, h as u32),
             fps: fps as u32,
             kbps,
-            hevc: codec == 1,
+            hevc: codec == CODEC_HEVC || codec == CODEC_PREFER_HEVC,
+            hevc_optional: codec == CODEC_PREFER_HEVC,
             flags,
             display_id,
             password,
@@ -65,16 +68,24 @@ impl Hello {
         })
     }
 
-    /// The stream extensions granted: region updates to an HEVC 4:2:0 viewer of a host that
-    /// can send them (`caps`: the host's CAP_* bits).
+    /// The stream extensions granted: region updates to a viewer of a host that sends them of this
+    /// codec (`caps`: the host's CAP_* bits).
     pub fn grant_stream(&self, caps: u32) -> u32 {
-        use uulan_core::regions::{CAP_REGIONS, CAP_TIERS};
+        use uulan_core::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         let asked = self.stream.unwrap_or(0);
-        if asked & CAP_REGIONS != 0 && self.hevc && self.flags & F_CHROMA_444 == 0 && caps & CAP_HEVC_REGIONS != 0 {
-            asked & (CAP_REGIONS | CAP_TIERS)
-        } else {
-            0
+        // Full chroma comes in tiered atlases: an older viewer can't take them.
+        let full = if self.flags & F_CHROMA_444 != 0 { CAP_TIERS | CAP_444 } else { 0 };
+        let needed = CAP_REGIONS | full;
+        if asked & needed != needed || !sends_regions(caps, self.hevc) {
+            return 0;
         }
+        let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
+        asked & (needed | CAP_TIERS | dual)
+    }
+
+    /// Asked for HEVC, but region updates in H.264 are better than none.
+    pub fn h264_regions(&self) -> bool {
+        self.stream.unwrap_or(0) & uulan_core::regions::CAP_H264_TOO != 0
     }
 
     /// For tests and tools: the bytes a viewer sends.
@@ -85,7 +96,11 @@ impl Hello {
             .u16(self.req.1 as u16)
             .u16(self.fps as u16)
             .u32(self.kbps)
-            .u8(self.hevc as u8)
+            .u8(match (self.hevc, self.hevc_optional) {
+                (true, true) => CODEC_PREFER_HEVC,
+                (true, false) => CODEC_HEVC,
+                (false, _) => CODEC_H264,
+            })
             .u8(self.flags)
             .u32(self.display_id)
             .u16(self.password.len() as u16)
@@ -192,6 +207,7 @@ mod tests {
             fps: 60,
             kbps: 50_000,
             hevc: true,
+            hevc_optional: false,
             flags: F_AUDIO | F_CLIPBOARD,
             display_id: 7,
             password: b"pw".to_vec(),
@@ -200,16 +216,39 @@ mod tests {
             stream: None,
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
+        for (hevc, hevc_optional) in [(false, false), (true, true)] {
+            let c = Hello { hevc, hevc_optional, ..h.clone() };
+            assert_eq!(Hello::parse(&c.encode()), Ok(c));
+        }
         // The stream trailer, with and without a screen.
-        use uulan_core::regions::{CAP_REGIONS, CAP_TIERS};
+        use uulan_core::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_H264_TOO, CAP_REGIONS, CAP_TIERS};
         for screen in [None, Some((2560, 1440, 200))] {
             let s = Hello { screen, stream: Some(CAP_REGIONS | CAP_TIERS), ..h.clone() };
             assert_eq!(Hello::parse(&s.encode()), Ok(s.clone()));
             assert_eq!(s.grant_stream(CAP_HEVC_REGIONS | CAP_SMALL_PACKETS), CAP_REGIONS | CAP_TIERS);
-            // Not from a host without it, not for H.264 or 4:4:4.
+            let dual = CAP_REGIONS | CAP_TIERS | CAP_DUAL_ATLAS;
+            assert_eq!(Hello { stream: Some(dual), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), dual);
+            assert_eq!(Hello { stream: Some(CAP_REGIONS | CAP_DUAL_ATLAS), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS);
+            assert_eq!(Hello { stream: Some(CAP_DUAL_ATLAS), ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+            // Not from a host without it (for this codec), nor 4:4:4 without full chroma.
             assert_eq!(s.grant_stream(CAP_SMALL_PACKETS), 0);
-            assert_eq!(Hello { hevc: false, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
-            assert_eq!(Hello { flags: F_CHROMA_444, ..s.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+            let h264 = Hello { hevc: false, ..s.clone() };
+            assert_eq!(h264.grant_stream(CAP_HEVC_REGIONS), 0);
+            // That H.264 does too is for the host to know, not granted.
+            let either = Hello { stream: Some(CAP_REGIONS | CAP_TIERS | CAP_H264_TOO), ..s.clone() };
+            assert_eq!((either.h264_regions(), s.h264_regions()), (true, false));
+            assert_eq!(either.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS | CAP_TIERS);
+            assert_eq!(h264.grant_stream(CAP_HEVC_REGIONS | CAP_REGIONS_ANY_CODEC), CAP_REGIONS | CAP_TIERS);
+            let c = Hello { flags: F_CHROMA_444, ..s.clone() };
+            assert_eq!(c.grant_stream(CAP_HEVC_REGIONS), 0);
+            assert_eq!(Hello { stream: Some(CAP_REGIONS | CAP_444), ..c.clone() }.grant_stream(CAP_HEVC_REGIONS), 0);
+            let full = Hello { stream: Some(dual | CAP_444), ..c.clone() };
+            assert_eq!(full.grant_stream(CAP_HEVC_REGIONS), dual | CAP_444);
+            assert_eq!(Hello { hevc: false, ..full.clone() }.grant_stream(CAP_REGIONS_ANY_CODEC), dual | CAP_444);
+            assert_eq!(full.grant_stream(0), 0);
+            assert_eq!(Hello { flags: 0, ..full }.grant_stream(CAP_HEVC_REGIONS), dual);
+            let single = Hello { stream: Some(CAP_REGIONS | CAP_TIERS | CAP_444), ..c };
+            assert_eq!(single.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS | CAP_TIERS | CAP_444);
         }
         assert_eq!(h.grant_stream(CAP_HEVC_REGIONS), 0);
         let mut old = h.encode();

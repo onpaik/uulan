@@ -92,7 +92,8 @@ struct SavedHostEntry: Identifiable, Equatable, Codable {
 }
 
 struct DesktopConfigSettings: Equatable, Codable {
-    var resolution: String = "R1440"
+    /// 新名字：以前存的 resolution 默认是 2K，分不清是不是自己选的，不再沿用。
+    var maxResolution: String = "Native"
     var fps: Int = 120
     var quality: String = "Ultra"
     var customMbps: Int = 80
@@ -109,7 +110,8 @@ struct DesktopConfigSettings: Equatable, Codable {
     var edgePos: Double = 0.5
 
     enum CodingKeys: String, CodingKey {
-        case resolution, fps, quality
+        case maxResolution = "max_resolution"
+        case fps, quality
         case customMbps = "custom_mbps"
         case codec
         case chroma444 = "chroma_444"
@@ -126,7 +128,7 @@ struct DesktopConfigSettings: Equatable, Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "R1440"
+        maxResolution = try c.decodeIfPresent(String.self, forKey: .maxResolution) ?? "Native"
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 120
         quality = try c.decodeIfPresent(String.self, forKey: .quality) ?? "Ultra"
         customMbps = try c.decodeIfPresent(Int.self, forKey: .customMbps) ?? 80
@@ -145,7 +147,7 @@ struct DesktopConfigSettings: Equatable, Codable {
 
     var connectionSettings: UulanConnectionSettings {
         var s = UulanConnectionSettings()
-        s.resolution = UulanResolution(rawValue: resolution) ?? .r1440
+        s.maxResolution = UulanResolution(rawValue: maxResolution) ?? .native
         s.fps = fps
         s.quality = UulanQuality(rawValue: quality) ?? .ultra
         s.customMbps = customMbps
@@ -159,7 +161,7 @@ struct DesktopConfigSettings: Equatable, Codable {
     }
 
     mutating func apply(_ s: UulanConnectionSettings) {
-        resolution = s.resolution.rawValue
+        maxResolution = s.maxResolution.rawValue
         fps = s.fps
         quality = s.quality.rawValue
         customMbps = s.customMbps
@@ -273,7 +275,7 @@ enum MobileBridge {
             mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
             mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
             mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
-            scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
+            scroll: { h, dx, dy, flags in uulan_net_scroll(h, dx, dy, flags) },
             releaseAll: { h in uulan_net_release_all(h) },
             clipboard: { h, text in uulan_net_clipboard(h, text) },
             clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
@@ -370,13 +372,22 @@ enum MobileBridge {
         return hosts
     }
 
-    /// 超级屏's sizes (labels), from the shared Rust list; the first is this device's own screen.
-    static let superScreenLabels: [String] = {
-        guard let raw = takeString(uulan_mobile_super_screens()),
+    /// 超级屏's sizes for a host with this OS, from the shared Rust list: index there and label; the
+    /// first is this device's own screen.
+    static func superScreens(hostOS: UInt8) -> [(index: Int, label: String)] {
+        hostOS == P.osWindows ? windowsSuperScreens : macSuperScreens
+    }
+    private static let macSuperScreens = loadSuperScreens(P.osMac)
+    private static let windowsSuperScreens = loadSuperScreens(P.osWindows)
+    private static func loadSuperScreens(_ hostOS: UInt8) -> [(index: Int, label: String)] {
+        guard let raw = takeString(uulan_mobile_super_screens(hostOS)),
               let arr = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [[String: Any]]
         else { return [] }
-        return arr.compactMap { $0["label"] as? String }
-    }()
+        return arr.compactMap { s in
+            guard let index = s["index"] as? Int, let label = s["label"] as? String else { return nil }
+            return (index, label)
+        }
+    }
 
     /// A hardware key (USB HID usage, `UIKey.keyCode`) -> PC Set-1 scancode (crates/core/src/keymap.rs).
     static func scancode(hidUsage: UInt16) -> UInt16? {

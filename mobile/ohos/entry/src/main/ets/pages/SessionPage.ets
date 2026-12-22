@@ -47,7 +47,7 @@ struct SessionPage {
     (dx: number, dy: number) => UulanClient.sendMouseRelative(dx, dy),
     (button: number, down: boolean, x: number, y: number, here: boolean) =>
       this.updateButton(this.touchButtons, button, down, x, y, here),
-    (dx: number, dy: number) => UulanClient.sendScroll(dx, dy),
+    (dx: number, dy: number) => UulanClient.sendScroll(dx, dy, true),
     () => this.syncLayout()
   ));
   private mainWindow?: window.Window;
@@ -432,14 +432,14 @@ struct SessionPage {
     const dy = Math.trunc(this.axisRestY);
     this.axisRestX -= dx;
     this.axisRestY -= dy;
-    if (dx || dy) UulanClient.sendScroll(dx, dy);
+    if (dx || dy) UulanClient.sendScroll(dx, dy, event.sourceTool === SourceTool.TOUCHPAD);
   }
 
   private handleVirtualWheel(dyVp: number): void {
     this.virtualWheelRest += dyVp * (this.touchMachine.naturalScroll ? 4 : -4);
     const dy = Math.trunc(this.virtualWheelRest);
     this.virtualWheelRest -= dy;
-    if (dy !== 0) UulanClient.sendScroll(0, dy);
+    if (dy !== 0) UulanClient.sendScroll(0, dy, true);
   }
 
   private updateButton(source: Set<number>, button: number, down: boolean, x: number, y: number, here: boolean): void {

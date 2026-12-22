@@ -28,11 +28,15 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut viewport_sent = false;
     let mut privacy_sent = (false, false);
     let mut privacy_swapped = false;
-    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[;WxH…]: 超级屏 at that size 2 s in, the next one every
-    // 10 s, then off.
+    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[@PCT][;WxH[@PCT]…]: 超级屏 at that size (0x0: --screen's) 2 s in,
+    // the next one every 10 s, then off.
     let mut super_screens: Vec<Option<crate::session::Screen>> = std::env::var("UULAN_TEST_SUPER_SCREEN")
         .map(|v| {
-            let size = |t: &str| t.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?, 100)));
+            let size = |t: &str| {
+                let (size, pct) = t.split_once('@').unwrap_or((t, "100"));
+                let (w, h) = size.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?, pct.parse().ok()?))
+            };
             v.split(';').map(size).chain([None]).rev().collect()
         })
         .unwrap_or_default();
@@ -41,12 +45,24 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
     let mut audio_last = 0u64;
-    let mut regions = RegionLog::new(client.info.regions, o.dump.as_deref(), (client.info.width, client.info.height))?;
+    let mut regions = RegionLog::new(client.info.regions, client.info.hevc, o.dump.as_deref(), (client.info.width, client.info.height))?;
     // Test hook: UULAN_TEST_KEYFRAME_AT=SECONDS[,SECONDS…] asks for a keyframe then (pictures to
     // check a region stream's canvas against).
     let mut keyframe_at: Vec<u64> = std::env::var("UULAN_TEST_KEYFRAME_AT")
         .map(|v| v.split(',').rev().filter_map(|s| s.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // Takes the sound like a player: 10 ms every 10 ms, as long as the session lasts.
+    let audio = std::sync::Arc::downgrade(&client.audio);
+    std::thread::spawn(move || {
+        let mut sink = [0i16; 960];
+        let mut due = Instant::now();
+        while let Some(audio) = audio.upgrade() {
+            audio.pop(&mut sink, 30);
+            drop(audio);
+            due += Duration::from_millis(10);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    });
     let mut ended = None;
     loop {
         if o.seconds.is_some_and(|s| start.elapsed() >= Duration::from_secs(s)) {
@@ -90,8 +106,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");
                     }
                 }
-                Event::Privacy(s) => {
-                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host)")
+                Event::Privacy(s, why) => {
+                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host) {why}")
                 }
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
@@ -229,6 +245,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 if ps != 0 && f.key && (f.id.wrapping_sub(ps as u32) as i32) >= 0 {
                     eprintln!("stream now {}x{} from keyframe {}", ps >> 48, (ps >> 32) & 0xFFFF, f.id);
                     client.stats.pending_size.store(0, Relaxed);
+                    regions.size = ((ps >> 48) as u32, (ps >> 32) as u32 & 0xFFFF);
                 }
                 total_frames += 1;
                 keyframes += f.key as u64;
@@ -256,18 +273,13 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 break;
             }
         }
-        // Drain audio like a player would (keeps the queue bounded and counts packets).
-        let mut sink = [0i16; 960];
-        while client.audio.queued_ms() > 20 {
-            client.audio.pop(&mut sink, 0);
-        }
         if last_print.elapsed() >= Duration::from_secs(1) {
             let dt = last_print.elapsed().as_secs_f64();
             last_print = Instant::now();
             let s = client.stats.take();
             let ap = client.audio.packets.load(Relaxed);
             let line = format!(
-                "{:5.1} fps  {:6.1} Mbit/s  采集→收齐 {:5.2} ms (max {:5.2})  rtt {:4.2} ms  重传 {} 丢帧 {} 关键帧请求 {}  音频包 {}/s 丢 {}",
+                "{:5.1} fps  {:6.1} Mbit/s  采集→收齐 {:5.2} ms (max {:5.2})  rtt {:4.2} ms  重传 {} 丢帧 {} 关键帧请求 {}  音频包 {}/s 丢 {} 断 {} 存 {} ms",
                 s.frames as f64 / dt,
                 s.bytes as f64 * 8.0 / dt / 1e6,
                 s.net_avg_ms,
@@ -278,6 +290,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 s.keyframe_requests,
                 ap - audio_last,
                 client.audio.lost.load(Relaxed),
+                client.audio.dropouts.load(Relaxed),
+                client.audio.queued_ms(),
             );
             audio_last = ap;
             match ctl {
@@ -353,21 +367,22 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     end
 }
 
-/// HEVC region packets received: packets and bytes per route; with --dump, the full-size stream
-/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc`, and `DUMP.idx` lists every frame
+/// Region packets received: packets and bytes per route; with --dump, the full-size stream
+/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc` (or `.h264`), and `DUMP.idx` lists every frame
 /// (`id plain|region route key full# atlas WxH atlas# header-hex`) so the canvas can be rebuilt.
 struct RegionLog {
     on: bool,
     size: (u32, u32),
     packets: [(u64, u64); 6],
     dump: Option<String>,
+    hevc: bool,
     idx: Option<std::io::BufWriter<std::fs::File>>,
     atlases: std::collections::HashMap<(u16, u16), (std::io::BufWriter<std::fs::File>, u64)>,
     full: u64,
 }
 
 impl RegionLog {
-    fn new(on: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
+    fn new(on: bool, hevc: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
         let idx = match dump {
             Some(d) if on => Some(std::io::BufWriter::new(std::fs::File::create(format!("{d}.idx"))?)),
             _ => None,
@@ -377,10 +392,26 @@ impl RegionLog {
             size,
             packets: [(0, 0); 6],
             dump: dump.map(str::to_string),
+            hevc,
             idx,
             atlases: Default::default(),
             full: 0,
         })
+    }
+
+    fn dump_atlas(&mut self, (w, h): (u16, u16), data: &[u8]) -> Result<(String, String)> {
+        let Some(d) = &self.dump else { return Ok(("-".into(), "-".into())) };
+        let e = match self.atlases.entry((w, h)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.{}", if self.hevc { "hevc" } else { "h264" }))?;
+                v.insert((std::io::BufWriter::new(file), 0))
+            }
+        };
+        e.0.write_all(data)?;
+        let index = e.1;
+        e.1 += 1;
+        Ok((format!("{w}x{h}"), index.to_string()))
     }
 
     /// The access unit of the full-size stream in `f`, if any.
@@ -404,7 +435,8 @@ impl RegionLog {
         self.packets[r].0 += 1;
         self.packets[r].1 += f.data.len() as u64;
         // An inline packet's payload (raw blocks, at most 4 KB) is needed to rebuild the canvas.
-        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - u.data.len()] };
+        let payload = u.data.len() + u.second.as_ref().map_or(0, |b| b.data.len());
+        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - payload] };
         let hex: String = header.iter().map(|b| format!("{b:02x}")).collect();
         let (mut full, mut atlas, mut atlas_n) = ("-".to_string(), "-".to_string(), "-".to_string());
         let mut out = None;
@@ -415,18 +447,13 @@ impl RegionLog {
                 out = Some(u.data);
             }
             Route::Atlas => {
-                if let (Some(d), Some((w, h))) = (&self.dump, u.plan.dimensions(self.size.0 as u16, self.size.1 as u16)) {
-                    let e = match self.atlases.entry((w, h)) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.hevc"))?;
-                            v.insert((std::io::BufWriter::new(file), 0))
-                        }
-                    };
-                    e.0.write_all(u.data)?;
-                    atlas = format!("{w}x{h}");
-                    atlas_n = e.1.to_string();
-                    e.1 += 1;
+                if let Some(size) = u.plan.dimensions(self.size.0 as u16, self.size.1 as u16) {
+                    (atlas, atlas_n) = self.dump_atlas(size, u.data)?;
+                    if let Some(extra) = u.second {
+                        let (second, index) = self.dump_atlas(extra.size, extra.data)?;
+                        atlas += &format!(",{second}");
+                        atlas_n += &format!(",{index}");
+                    }
                 }
             }
             _ => {}

@@ -15,6 +15,7 @@ const NATIVE: (u32, u32) = (2560, 1440);
 struct Seen {
     keys: Vec<(u16, bool)>,
     moves: Vec<(u16, u16)>,
+    scrolls: Vec<(i16, i16, ScrollKind)>,
     rates: Vec<(u32, u32)>,
     resizes: Vec<(u32, u32)>,
     privacy: Vec<&'static str>,
@@ -22,8 +23,11 @@ struct Seen {
     stopped: bool,
 }
 
+#[derive(Default)]
 struct FakeHost {
     seen: Arc<Mutex<Seen>>,
+    /// More than the ones below.
+    caps: u32,
 }
 
 impl Host for FakeHost {
@@ -31,7 +35,7 @@ impl Host for FakeHost {
         OS_MAC
     }
     fn caps(&self) -> u32 {
-        CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE
+        self.caps | CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE
     }
     fn name(&self) -> String {
         "fake".into()
@@ -51,7 +55,7 @@ struct FakeSession {
 
 impl HostSession for FakeSession {
     fn displays(&self) -> Vec<DisplayInfo> {
-        FakeHost { seen: self.seen.clone() }.displays()
+        FakeHost::default().displays()
     }
     fn display(&self) -> (u32, String) {
         (1, "Fake".into())
@@ -61,7 +65,16 @@ impl HostSession for FakeSession {
         let size = window_size(NATIVE, base, spec.viewport, 0);
         let (fps, _) = (spec.rates)(base, size);
         let v = Arc::new(FakeVideo {
-            info: Mutex::new(VideoInfo { native: NATIVE, base, size, hevc: spec.hevc, encoder: "fake".into(), ..Default::default() }),
+            info: Mutex::new(VideoInfo {
+                native: NATIVE,
+                base,
+                size,
+                hevc: spec.hevc,
+                chroma_444: spec.chroma_444,
+                regions: spec.regions != 0,
+                encoder: "fake".into(),
+                ..Default::default()
+            }),
             fps: AtomicU32::new(fps),
             next_id: AtomicU32::new(1),
             key: AtomicBool::new(true),
@@ -144,7 +157,9 @@ impl Input for FakeInput {
         self.0.lock().unwrap().keys.push((sc, down));
     }
     fn button(&self, _: u8, _: bool, _: u16, _: u16, _: bool) {}
-    fn scroll(&self, _: i16, _: i16) {}
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        self.0.lock().unwrap().scrolls.push((dx, dy, kind));
+    }
     fn mouse_move(&self, x: u16, y: u16) {
         self.0.lock().unwrap().moves.push((x, y));
     }
@@ -180,7 +195,7 @@ impl Privacy for FakePrivacy {
     }
     fn set_image(&mut self, _: Option<Vec<u8>>) {}
     fn displays_off(&mut self, _: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
-        anyhow::bail!("not here")
+        anyhow::bail!("没有虚拟显示器")
     }
     fn displays_on(&mut self) {}
 }
@@ -192,6 +207,7 @@ fn params(password: &str) -> Params {
         fps: 60,
         bitrate_kbps: 50_000,
         hevc: true,
+        prefer_hevc: false,
         chroma_444: false,
         cursor_in_video: true,
         audio: false,
@@ -217,7 +233,7 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 #[test]
 fn viewer_and_engine_over_loopback() {
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let host = Arc::new(FakeHost { seen: seen.clone() });
+    let host = Arc::new(FakeHost { seen: seen.clone(), caps: 0 });
     let tlog = std::env::temp_dir().join(format!("uulan-loopback-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&tlog);
     let opts = Options { port: 0, password: "pw".into(), discovery: false, telemetry_log: Some(tlog.clone()), ..Default::default() };
@@ -257,11 +273,17 @@ fn viewer_and_engine_over_loopback() {
     client.input.key(0x1E, false);
     client.input.mouse_move(100, 200);
     client.input.clipboard("hello from the viewer");
+    // A wheel notch, trackpad pixels, what it coasts on with: the host is told which is which.
+    let scrolls = [(0, 120, ScrollKind::Wheel), (-3, 7, ScrollKind::Fingers), (0, 5, ScrollKind::Coasting)];
+    for (dx, dy, kind) in scrolls {
+        client.input.scroll(dx, dy, kind);
+    }
     wait_for("input", || {
         let s = seen.lock().unwrap();
-        s.keys.len() >= 2 && !s.moves.is_empty() && !s.texts.is_empty()
+        s.keys.len() >= 2 && !s.moves.is_empty() && !s.texts.is_empty() && s.scrolls.len() >= 3
     });
     assert_eq!(seen.lock().unwrap().keys[..2], [(0x1E, true), (0x1E, false)]);
+    assert_eq!(seen.lock().unwrap().scrolls[..3], scrolls);
     assert_eq!(seen.lock().unwrap().texts[0], "hello from the viewer");
 
     // The window shrinks: the stream follows, announced before its first frame.
@@ -274,17 +296,18 @@ fn viewer_and_engine_over_loopback() {
     client.input.set_visible(false);
     wait_for("hidden rate", || seen.lock().unwrap().rates.iter().any(|r| r.0 == HIDDEN_FPS));
 
-    // Privacy screen: cover up, then down.
-    client.input.privacy(PRIVACY_MODE_COVER, None);
-    let mut states = Vec::new();
-    let t = Instant::now();
-    while states.len() < 1 && t.elapsed() < Duration::from_secs(5) {
-        if let Ok(Event::Privacy(p)) = client.events.recv_timeout(Duration::from_millis(100)) {
-            states.push(p);
+    // Privacy screen: cover up, dark displays (which this host has not: it says why), then down.
+    for (mode, why) in [(PRIVACY_MODE_COVER, ""), (PRIVACY_MODE_DISPLAYS_OFF, "没有虚拟显示器")] {
+        client.input.privacy(mode, None);
+        let mut answer = None;
+        let t = Instant::now();
+        while answer.is_none() && t.elapsed() < Duration::from_secs(5) {
+            if let Ok(Event::Privacy(state, why)) = client.events.recv_timeout(Duration::from_millis(100)) {
+                answer = Some((state, why));
+            }
         }
+        assert_eq!(answer, Some((PRIVACY_ON, why.to_string())));
     }
-    assert_eq!(states, [PRIVACY_ON]);
-    client.input.privacy(PRIVACY_MODE_DISPLAYS_OFF, None);
     client.input.privacy(PRIVACY_MODE_OFF, None);
     wait_for("cover down", || seen.lock().unwrap().privacy.contains(&"uncover"));
 
@@ -346,7 +369,7 @@ fn adb_forwarding() {
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         s
     };
-    let host = Arc::new(FakeHost { seen: Default::default() });
+    let host = Arc::new(FakeHost::default());
     let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
     let server = Server::start(host, opts).unwrap();
     let connect = |enabled| {
@@ -445,4 +468,22 @@ fn adb_forwarding() {
     last.frames.recv_timeout(Duration::from_secs(3)).unwrap();
     drop(last);
     wait_for("ADB listener shutdown", || TcpListener::bind(forwarded).is_ok());
+}
+
+#[test]
+fn region_updates_and_full_chroma_are_agreed_on_together() {
+    for caps in [0, CAP_HEVC_REGIONS, CAP_HEVC_REGIONS | CAP_REGIONS_ANY_CODEC] {
+        let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+        let server = Server::start(Arc::new(FakeHost { caps, ..Default::default() }), opts).unwrap();
+        for (hevc, regions, chroma_444) in
+            [true, false].into_iter().flat_map(|c| [(c, false, true), (c, true, false), (c, true, true)])
+        {
+            let client = net::connect("127.0.0.1", server.port(), &Params { hevc, regions, chroma_444, ..params("pw") }).unwrap();
+            let granted = regions && sends_regions(caps, hevc);
+            // Full chroma comes with region updates of any codec, else with HEVC only.
+            let full = chroma_444 && (granted || hevc);
+            let i = &client.info;
+            assert_eq!((i.hevc, i.regions, i.dual_atlas, i.chroma_444), (hevc, granted, granted, full), "{caps} {regions}");
+        }
+    }
 }

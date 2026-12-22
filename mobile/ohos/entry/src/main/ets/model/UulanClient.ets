@@ -39,7 +39,7 @@ export class UulanClient {
     uulan.sendMouseButton(button, down, x, y, here);
   }
 
-  static sendScroll(dx: number, dy: number): void { uulan.sendScroll(dx, dy); }
+  static sendScroll(dx: number, dy: number, precise: boolean): void { uulan.sendScroll(dx, dy, precise); }
   static sendKey(scancode: number, down: boolean): void { uulan.sendKey(scancode, down); }
 
   static shortcutScancode(code: number): number {

@@ -6,6 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+/// Hardware H.264 encoders and decoders stop at 4096 pixels a side (HEVC: 8192).
+pub const H264_MAX_SIDE: u32 = 4096;
+
+/// 传输分辨率上限: the most the host may send. Normally its screen as it is (`Native`: no limit); a
+/// lower one is for a GPU that can't keep up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resolution {
     Native,
@@ -42,13 +47,13 @@ impl Resolution {
 
     pub fn label(self) -> &'static str {
         match self {
-            Resolution::Native => "原生分辨率",
-            Resolution::R2160 => "4K  3840×2160",
-            Resolution::R1944 => "1944p  3456×1944",
-            Resolution::R1800 => "1800p  3200×1800",
-            Resolution::R1440 => "2K  2560×1440",
-            Resolution::R1080 => "1080p  1920×1080",
-            Resolution::R720 => "720p  1280×720",
+            Resolution::Native => "不限制",
+            Resolution::R2160 => "最高 4K（3840×2160）",
+            Resolution::R1944 => "最高 1944p（3456×1944）",
+            Resolution::R1800 => "最高 1800p（3200×1800）",
+            Resolution::R1440 => "最高 2K（2560×1440）",
+            Resolution::R1080 => "最高 1080p（1920×1080）",
+            Resolution::R720 => "最高 720p（1280×720）",
         }
     }
 
@@ -78,6 +83,7 @@ impl Resolution {
     }
 }
 
+/// 画质: how hard the picture is compressed, i.e. the bitrate. Never its size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
     Smooth,
@@ -293,18 +299,24 @@ pub fn local_shortcuts_json(list: &[LocalShortcut]) -> String {
     serde_json::to_string(list).unwrap_or_else(|_| "[]".into())
 }
 
+/// This viewer composes region updates (client/src/win/regions.rs, ViewerRegions.swift).
+pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos"));
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub resolution: Resolution,
+    /// Saved under a new name: `resolution` was a choice with 2K as the default, and a saved one
+    /// doesn't say whether it was picked.
+    pub max_resolution: Resolution,
     pub fps: u16,
     pub quality: Quality,
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
-    /// HEVC region updates (HEVC 局部更新, experimental): a Windows viewer of a Mac host gets
-    /// only the changed parts of the screen. HEVC 4:2:0 (it turns 4:4:4 off).
-    pub hevc_regions: bool,
+    /// Region updates (局部更新): a desktop viewer of a Mac host gets only the changed parts of the
+    /// screen, whatever the codec, also in 4:4:4. (Configs saved before they were on by default
+    /// have them off as `hevc_regions`.)
+    pub regions: bool,
     pub audio: bool,
     pub clipboard: bool,
     pub cursor_in_video: bool,
@@ -326,13 +338,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            resolution: Resolution::R1440,
+            max_resolution: Resolution::Native,
             fps: 120,
             quality: Quality::Ultra,
             custom_mbps: 80,
             codec: CodecPref::Auto,
             chroma_444: false,
-            hevc_regions: false,
+            regions: true,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
@@ -357,35 +369,69 @@ impl Settings {
         ((px * self.quality.bpp() / 1000.0) as u32).clamp(3_000, 400_000)
     }
 
-    /// HEVC for anything above ~4 MP (4K) or when 4:4:4 mode is enabled: Apple's H.264 encoder
-    /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. H.264
-    /// otherwise: lowest latency and decodes everywhere.
+    /// A quality's name and what it takes on a screen of `native` size: "超清（约 149 Mbit/s）".
+    pub fn quality_label(&self, quality: Quality, native: Option<(u32, u32)>) -> String {
+        let name = quality.label();
+        let size = match (quality, native) {
+            (Quality::Custom, _) => (0, 0), // doesn't go by the size
+            (_, None) => return name.into(),
+            (_, n) => self.max_resolution.estimate(n),
+        };
+        let kbps = Settings { quality, ..self.clone() }.bitrate_kbps(size);
+        format!("{name}（{}{:.0} Mbit/s）", if quality == Quality::Custom { "" } else { "约 " }, kbps as f64 / 1000.0)
+    }
+
+    /// Whether it takes HEVC whatever the host's encoder is like: anything above ~4 MP (4K; Apple's
+    /// H.264 encoder needs ~23 ms per 4K frame, HEVC ~10 ms), 4:4:4 (hardware decodes it in HEVC
+    /// only) and region updates (about half as many bits). Below that see [`Self::prefer_hevc`].
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
             CodecPref::H264 => false,
             CodecPref::Hevc => true,
             CodecPref::Auto => {
-                hevc_available && (self.chroma_444 || self.regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
+                hevc_available && (self.chroma_444 || self.composes_regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
             }
         }
     }
 
-    /// Region updates asked for: only the Windows viewer composes them.
-    pub fn regions(&self) -> bool {
-        self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
+    /// "Automatic" where this computer decodes HEVC: the host is asked for it at any size, unless its
+    /// GPU is faster with H.264 (`proto::CODEC_PREFER_HEVC`). It looks better at the same bitrate,
+    /// and a Mac encodes it faster too (M4: 5 ms against 8.5 at 1080p, 7 against 9.3 at 1440p).
+    pub fn prefer_hevc(&self, hevc_available: bool) -> bool {
+        self.codec == CodecPref::Auto && hevc_available
+    }
+
+    /// Region updates asked for: the desktop viewers compose them (Windows, Mac; not the phones).
+    pub fn composes_regions(&self) -> bool {
+        self.regions && COMPOSES_REGIONS
+    }
+
+    /// Whether to ask for 4:4:4 in this codec: region updates bring it in any, plain video in HEVC only.
+    pub fn chroma_444_with(&self, hevc: bool) -> bool {
+        self.chroma_444 && (hevc || self.composes_regions())
+    }
+
+    /// These settings as a host running `os` takes them (None: not known): only a Mac sends region
+    /// updates, a Windows host none (its viewer needn't insist on HEVC for them).
+    pub fn for_host(&self, os: Option<u8>) -> Settings {
+        let mut s = self.clone();
+        s.regions &= os != Some(crate::proto::OS_WINDOWS);
+        s
     }
 
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
-        let (w, h) = self.resolution.request();
-        let size = self.resolution.estimate(native);
-        let hevc = self.use_hevc(size, hevc_available);
+        let (w, h) = self.max_resolution.request();
+        let size = self.max_resolution.estimate(native);
+        // A screen of unknown size may be 4K: the codec that does both.
+        let hevc = self.use_hevc(self.max_resolution.estimate(native.or(Some((3840, 2160)))), hevc_available);
         Params {
             width: w,
             height: h,
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc && !self.regions(),
+            prefer_hevc: self.prefer_hevc(hevc_available),
+            chroma_444: self.chroma_444_with(hevc),
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -395,7 +441,7 @@ impl Settings {
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             viewport: None,
             screen: None,
-            regions: self.regions() && hevc,
+            regions: self.composes_regions(),
         }
     }
 }
@@ -705,10 +751,13 @@ mod tests {
 
     #[test]
     fn chroma_444_prefers_hevc_when_available() {
-        let mut s = Settings::default();
+        let mut s = Settings { regions: false, ..Settings::default() };
         assert!(!s.chroma_444);
-        // 1080p Auto without 4:4:4 uses H.264.
+        // 1080p Auto without 4:4:4: HEVC if the host is good at it.
         assert!(!s.use_hevc((1920, 1080), true));
+        let p = s.to_params("", 0, Some((1920, 1080)), true);
+        assert_eq!((p.hevc, p.prefer_hevc), (false, true));
+        assert!(!s.to_params("", 0, Some((1920, 1080)), false).prefer_hevc);
         // Enabling 4:4:4 with Auto + hevc_available selects HEVC even below 4K.
         s.chroma_444 = true;
         assert!(s.use_hevc((1920, 1080), true));
@@ -718,7 +767,7 @@ mod tests {
         s.codec = CodecPref::H264;
         assert!(!s.use_hevc((3840, 2160), true));
         let p_h264 = s.to_params("123456", 0, Some((1920, 1080)), true);
-        assert!(!p_h264.hevc && !p_h264.chroma_444);
+        assert!(!p_h264.hevc && !p_h264.prefer_hevc && !p_h264.chroma_444);
         // Without HEVC hardware support, Auto disables 4:4:4 too.
         s.codec = CodecPref::Auto;
         let p_no_hevc = s.to_params("123456", 0, Some((1920, 1080)), false);
@@ -726,6 +775,34 @@ mod tests {
         // to_params forwards chroma_444 when HEVC is used.
         let p = s.to_params("123456", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
+        // Region updates bring it whatever the codec: chosen, or all this computer decodes.
+        s.regions = true;
+        for (codec, hevc_available, hevc) in
+            [(CodecPref::Auto, true, true), (CodecPref::Auto, false, false), (CodecPref::H264, true, false), (CodecPref::Hevc, true, true)]
+        {
+            s.codec = codec;
+            let p = s.to_params("", 0, Some((1920, 1080)), hevc_available);
+            assert_eq!((p.hevc, p.regions), (hevc, COMPOSES_REGIONS), "{codec:?}");
+            assert_eq!(p.chroma_444, hevc || COMPOSES_REGIONS, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn region_updates_are_on_by_default_toward_a_mac() {
+        // Saved before under the old name, off: on now.
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"hevc_regions":false}}"#).unwrap();
+        assert!(cfg.settings.regions);
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"regions":false}}"#).unwrap();
+        assert!(!cfg.settings.regions);
+        let s = Settings::default();
+        for os in [None, Some(crate::proto::OS_MAC)] {
+            assert_eq!(s.for_host(os).composes_regions(), COMPOSES_REGIONS);
+            assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), COMPOSES_REGIONS);
+        }
+        // A Windows host sends none: a small screen doesn't need HEVC.
+        let windows = s.for_host(Some(crate::proto::OS_WINDOWS));
+        assert!(!windows.composes_regions() && !windows.use_hevc((1920, 1080), true));
+        assert!(windows.use_hevc((3840, 2160), true));
     }
 
     #[test]
@@ -733,6 +810,39 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
+    }
+
+    #[test]
+    fn the_host_screen_is_sent_as_it_is() {
+        // Saved before, 2K (the old default) or picked: no limit now.
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"resolution":"R1440"}}"#).unwrap();
+        assert_eq!(cfg.settings.max_resolution, Resolution::Native);
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"max_resolution":"R1080"}}"#).unwrap();
+        assert_eq!(cfg.settings.max_resolution, Resolution::R1080);
+        // The quality is the bitrate, whatever it is the size stays.
+        let mut kbps = Vec::new();
+        for quality in [Quality::Smooth, Quality::High, Quality::Ultra, Quality::Original, Quality::Custom] {
+            let p = Settings { quality, ..Settings::default() }.to_params("", 0, Some((3840, 2160)), true);
+            assert_eq!((p.width, p.height, p.hevc), (0, 0, true));
+            kbps.push(p.bitrate_kbps / 1000);
+        }
+        assert_eq!(kbps, [39, 79, 149, 298, 80]);
+        // A screen of unknown size may be 4K; a limit says it isn't.
+        let windows = |max_resolution| Settings { max_resolution, ..Settings::default() }.for_host(Some(crate::proto::OS_WINDOWS));
+        assert!(windows(Resolution::Native).to_params("", 0, None, true).hevc);
+        assert!(!windows(Resolution::R1440).to_params("", 0, None, true).hevc);
+    }
+
+    #[test]
+    fn quality_labels_say_the_bitrate() {
+        let mut s = Settings::default();
+        let uhd = Some((3840, 2160));
+        assert_eq!(s.quality_label(Quality::Ultra, uhd), "超清（约 149 Mbit/s）");
+        assert_eq!(s.quality_label(Quality::Ultra, None), "超清");
+        assert_eq!(s.quality_label(Quality::Custom, None), "自定义（80 Mbit/s）");
+        s.fps = 60;
+        s.max_resolution = Resolution::R1440;
+        assert_eq!(s.quality_label(Quality::Ultra, uhd), "超清（约 33 Mbit/s）");
     }
 
     #[test]

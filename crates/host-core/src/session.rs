@@ -7,8 +7,9 @@ use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceCon
 use crate::hello::{self, Hello, HelloAck, HelloError};
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
+use crate::regions::pace::Motion;
 use crate::server::{Server, Status};
-use crate::stream::{effective_kbps, hidden_kbps, Geometry};
+use crate::stream::{effective_kbps, hidden_kbps, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
@@ -451,7 +452,14 @@ impl Session {
             }
             T_SCROLL => {
                 if let (Some(dx), Some(dy), Some(i)) = (r.u16(), r.u16(), input()) {
-                    i.scroll(dx as i16, dy as i16);
+                    // Viewers before the flag: a wheel sends whole notches (120), a trackpad or a
+                    // finger drag anything in between.
+                    let kind = match r.u8() {
+                        Some(f) => ScrollKind::from_flags(f),
+                        None if dx as i16 % 120 != 0 || dy as i16 % 120 != 0 => ScrollKind::Fingers,
+                        None => ScrollKind::Wheel,
+                    };
+                    i.scroll(dx as i16, dy as i16, kind);
                 }
             }
             T_RELEASE_ALL => {
@@ -503,6 +511,8 @@ impl Session {
                 let mode = r.u8().unwrap_or(PRIVACY_MODE_OFF);
                 let screen = match (r.u16(), r.u16(), r.u16()) {
                     (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
+                    // 超级屏 the size of the viewer's own screen.
+                    (Some(_), Some(_), Some(_)) => Some(OWN_SCREEN),
                     _ => None,
                 };
                 if let Some(p) = self.privacy.get() {
@@ -568,22 +578,13 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
     }
 }
 
-fn codec_name(info: &VideoInfo) -> &'static str {
-    match (info.hevc, info.chroma_444, info.regions) {
-        (true, _, true) => "HEVC regions",
-        (true, true, _) => "HEVC 4:4:4",
-        (true, false, _) => "HEVC",
-        _ => "H.264",
-    }
+fn codec_name(info: &VideoInfo) -> String {
+    uulan_core::net::stream_name(info.hevc, info.chroma_444, info.regions)
 }
 
-fn codec_id(info: &VideoInfo) -> &'static str {
-    match (info.hevc, info.chroma_444, info.regions) {
-        (true, _, true) => "HEVC_REGIONS",
-        (true, true, _) => "HEVC_444",
-        (true, false, _) => "HEVC",
-        _ => "H264",
-    }
+/// For telemetry: "HEVC_444_REGIONS".
+fn codec_id(info: &VideoInfo) -> String {
+    codec_name(info).to_uppercase().replace(['.', ':'], "").replace(' ', "_")
 }
 
 fn random_token() -> u32 {
@@ -700,7 +701,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         platform.stop();
         return refuse(&mut rd, 3, &reason::replaced(who));
     }
-    let input = platform.input();
+    let motion = Arc::new(Motion::default());
+    let input = platform.input().map(|i| Arc::new(Watched { input: i, motion: motion.clone() }) as Arc<dyn Input>);
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
@@ -741,13 +743,17 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         regions: stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
-        chroma_444: hello.hevc && hello.flags & F_CHROMA_444 != 0,
+        hevc_optional: hello.hevc_optional,
+        h264_regions: hello.h264_regions(),
+        // Region updates pack it into 4:2:0 pictures; plain video needs HEVC for it.
+        chroma_444: hello.flags & F_CHROMA_444 != 0 && (hello.hevc || stream & uulan_core::regions::CAP_444 != 0),
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
             let c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0);
             (c.fps(), effective_kbps(c.kbps(), base, size))
         }),
+        motion,
     };
     let video = match platform.start_video(spec, FrameOut::new(server.udp.clone(), token)) {
         Ok(v) => v,
@@ -860,6 +866,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         let control = Control {
             session: session.clone(),
             video,
+            regions: RegionRates::new(ctrl.fps()),
             adapt: Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry),
             geometry,
             hidden: false,
@@ -912,6 +919,7 @@ struct Control {
     session: Arc<Session>,
     video: Arc<dyn Video>,
     adapt: Adaptation,
+    regions: RegionRates,
     geometry: Geometry,
     hidden: bool,
     resize_due: bool,
@@ -939,9 +947,8 @@ impl Control {
                     // asked for before it heard of the switch (sized for the old display) may
                     // have been done on the new one since.
                     let size = self.video.info().size;
-                    let (vp, congest) = (self.geometry.viewport, self.geometry.congest);
-                    self.geometry = Geometry::new(info.native, info.base, size, vp);
-                    self.geometry.congest = congest;
+                    self.geometry = Geometry::new(info.native, info.base, size, self.geometry.viewport);
+                    self.adapt.full_resolution();
                     self.cursor_scale();
                     self.resize_due = true;
                     if self.status.size != size {
@@ -967,14 +974,43 @@ impl Control {
         &self.session.link
     }
 
-    fn rate_now(&self) -> (u32, u32) {
+    /// The frame rate and bitrate aimed for, at the session's full size.
+    fn targets(&self) -> (u32, u32) {
         let c = &self.adapt.ctrl;
-        let kbps = effective_kbps(c.kbps(), self.geometry.base, self.geometry.cur);
+        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps())
+    }
+
+    /// What the encoder gets: for the stream's size, and for a minimized viewer.
+    fn rate_now(&self) -> (u32, u32) {
+        let (fps, kbps) = self.targets();
+        let kbps = effective_kbps(kbps, self.geometry.base, self.geometry.cur);
         if self.hidden {
-            (HIDDEN_FPS, hidden_kbps(kbps, c.fps()))
+            (HIDDEN_FPS, hidden_kbps(kbps, fps))
         } else {
-            (c.fps(), kbps)
+            (fps, kbps)
         }
+    }
+
+    /// Puts changed targets into effect and tells the viewer.
+    fn retarget(&mut self, reason: Option<u8>) {
+        let (fps, kbps) = self.targets();
+        if (fps, kbps) == (self.status.fps, self.status.kbps) {
+            return;
+        }
+        if reason.is_none() {
+            log(format!("{} now: {fps} fps / {kbps} kbps", if fps > self.adapt.ctrl.fps() { "region updates" } else { "whole pictures" }));
+        }
+        if !self.hidden {
+            let (fps, kbps) = self.rate_now();
+            self.video.set_rate(fps, kbps);
+        }
+        if self.telemetry {
+            let reason = reason.unwrap_or(if fps < self.status.fps { REASON_ENCODE } else { REASON_PROBE });
+            self.session.link.send(T_STREAM_TARGETS, &hello::stream_targets(reason, fps, kbps, self.adapt.ctrl.revision()));
+        }
+        self.status.fps = fps;
+        self.status.kbps = kbps;
+        self.publish();
     }
 
     /// Minimized viewer: nobody is looking, so a low frame rate.
@@ -1057,10 +1093,10 @@ impl Control {
     /// One 500 ms interval for the telemetry log: the host's stages and, if the viewer reported,
     /// its latest report and the counters since the last interval.
     fn interval_json(&self, v: &VideoStats, u: &crate::udp::IntervalStats, deltas: &[TelemetryDelta]) -> serde_json::Value {
-        let c = &self.adapt.ctrl;
+        let (fps, kbps) = self.targets();
         let mut o = json!({
-            "target_fps": c.fps(),
-            "target_kbps": c.kbps(),
+            "target_fps": fps,
+            "target_kbps": kbps,
             "width": self.geometry.cur.0,
             "height": self.geometry.cur.1,
             "hidden": self.hidden,
@@ -1158,7 +1194,9 @@ impl Control {
         let u = s.udp.take_interval();
         let (deltas, last_rx) = s.inbox.lock().unwrap().take();
         let now = now_us();
-        let host = HostInterval {
+        let other_rate = self.regions.sent(v.encoded, v.whole, self.adapt.ctrl.fps());
+        let mut reason = None;
+        let mut host = HostInterval {
             cap_frames: v.captured,
             enc_frames: v.encoded,
             enc_superseded: v.superseded,
@@ -1166,7 +1204,11 @@ impl Control {
             encode: v.encode,
             send_queue: u.send_queue,
             send_errors: u.send_errors as u32,
+            regions: self.regions.active(),
         };
+        if other_rate {
+            (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
+        }
         for act in self.adapt.tick(&host, &deltas, last_rx, self.hidden, now) {
             match act {
                 Action::Pace { old, new } => {
@@ -1186,13 +1228,8 @@ impl Control {
                     }
                 }
                 Action::Rate(c) => {
-                    if !self.hidden {
-                        let kbps = effective_kbps(c.new_kbps, self.geometry.base, self.geometry.cur);
-                        self.video.set_rate(c.new_fps, kbps);
-                    }
-                    if self.telemetry {
-                        s.link.send(T_STREAM_TARGETS, &hello::stream_targets(c.reason, c.new_fps, c.new_kbps, c.revision));
-                    }
+                    self.regions.changed(&c);
+                    reason = Some(c.reason);
                     log(format!(
                         "adapt [{}] rev={}: {} fps / {} kbps -> {} fps / {} kbps (net cap {} kbps)",
                         reason_name(c.reason),
@@ -1206,17 +1243,21 @@ impl Control {
                     if let Some(t) = &self.tlog {
                         t.event("rate_change", telemetry_log::rate_change(&c));
                     }
-                    self.status.fps = c.new_fps;
-                    self.status.kbps = c.new_kbps;
-                    self.publish();
                 }
                 Action::Congest { level, reason } => {
+                    // The one time the picture gets smaller by itself: say so.
+                    match (self.geometry.congest, level) {
+                        (0, 1..) => self.link().notice("网络太慢，画面暂时缩小了，网络恢复后会自动还原"),
+                        (1.., 0) => self.link().notice("网络恢复了，画面已还原"),
+                        _ => {}
+                    }
                     self.geometry.congest = level;
                     self.resize_due = true;
                     self.try_resize(reason);
                 }
             }
         }
+        self.retarget(reason);
         self.try_resize("window");
         if let Some(t) = &self.tlog {
             t.event("interval", self.interval_json(&v, &u, &deltas));
@@ -1246,13 +1287,13 @@ impl Control {
         self.ticks += 1;
         if self.ticks % 10 == 0 {
             let f = std::mem::take(&mut self.five);
-            let c = &self.adapt.ctrl;
+            let (fps, kbps) = self.targets();
             let mut line = format!(
                 "{}x{} target {} fps / {} kbps | {}capture {:.0} fps | encode {:.0} fps avg {:.1} max {:.1} ms (drop {}, key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {}, err {} | pace {} Mbit/s",
                 self.geometry.cur.0,
                 self.geometry.cur.1,
-                c.fps(),
-                c.kbps(),
+                fps,
+                kbps,
                 f.desktop.map(|n| format!("desktop {:.0}/s, ", n as f64 / 5.0)).unwrap_or_default(),
                 f.cap as f64 / 5.0,
                 f.enc as f64 / 5.0,
@@ -1355,5 +1396,46 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             }
         }
         Err(e) => log(format!("file connection from {ip}: {e:#}")),
+    }
+}
+
+/// The platform's input, watched on the way for drags and scrolls ([`Motion`]).
+struct Watched {
+    input: Arc<dyn Input>,
+    motion: Arc<Motion>,
+}
+
+impl Input for Watched {
+    fn key(&self, scancode: u16, down: bool, repeat: bool) {
+        self.input.key(scancode, down, repeat);
+    }
+
+    fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool) {
+        self.motion.button(button, down, (!at_current).then_some((x, y)), now_us());
+        self.input.button(button, down, x, y, at_current);
+    }
+
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        self.motion.scrolled(dx, dy, now_us());
+        self.input.scroll(dx, dy, kind);
+    }
+
+    fn mouse_move(&self, x: u16, y: u16) {
+        self.motion.moved(x, y, now_us());
+        self.input.mouse_move(x, y);
+    }
+
+    fn mouse_rel(&self, dx: i16, dy: i16) {
+        self.motion.moved_by(dx, dy, now_us());
+        self.input.mouse_rel(dx, dy);
+    }
+
+    fn release_all(&self) {
+        self.motion.released();
+        self.input.release_all();
+    }
+
+    fn paste(&self) {
+        self.input.paste();
     }
 }

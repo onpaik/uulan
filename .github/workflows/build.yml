@@ -48,6 +48,7 @@ jobs:
           xcodebuild -version
           swift --version
 
+      # x86_64: the app for Intel Macs, built here too.
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
@@ -118,6 +119,24 @@ jobs:
             uulan-macos-arm64.pkg
             uulan-macos-x86_64.pkg
           if-no-files-found: error
+
+  # The Intel app on an Intel Mac, the only one there is to try it on: it installs and starts. Nothing
+  # waits for this job: GitHub drops these machines in the autumn of 2027.
+  macos-intel:
+    name: macOS app on an Intel Mac
+    needs: macos
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uulan-macos
+
+      - name: Install and start
+        run: |
+          sudo installer -pkg uulan-macos-x86_64.pkg -target /
+          /Applications/uulan.app/Contents/MacOS/uulan --help
+          /Applications/uulan.app/Contents/MacOS/uulan --host-probe
 
   windows:
     name: Windows exe + setup + tests

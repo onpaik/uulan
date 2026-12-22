@@ -40,6 +40,9 @@ final class VirtualScreen {
     private static var users = 0
     private static var removal: DispatchWorkItem?
     private static let queue = DispatchQueue(label: "uulan.virtual-screen")
+    /// The displays this process made, by id (a lock of its own: `lock` may be held then).
+    private static let specsLock = NSLock()
+    private static var specs: [CGDirectDisplayID: Spec] = [:]
 
     private let handle: UnsafeMutableRawPointer
     let id: CGDirectDisplayID
@@ -58,11 +61,23 @@ final class VirtualScreen {
         return activeDisplays().filter { $0 != ours && !isPlaceholder($0) && CGDisplayVendorNumber($0) != vendor }
     }
 
+    /// Those and the ones mirroring another display (超级屏 mirrors them all: not active then).
+    static func realOnlineDisplays() -> [CGDirectDisplayID] {
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &n)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+        CGGetOnlineDisplayList(n, &ids, &n)
+        lock.lock()
+        let ours = current?.id
+        lock.unlock()
+        return ids.prefix(Int(n)).filter { $0 != ours && !isPlaceholder($0) && CGDisplayVendorNumber($0) != vendor }
+    }
+
     static func isPlaceholder(_ id: CGDirectDisplayID) -> Bool {
         CGDisplayVendorNumber(id) == placeholderVendor && CGDisplayModelNumber(id) == placeholderModel
     }
 
-    private static func activeDisplays() -> [CGDirectDisplayID] {
+    static func activeDisplays() -> [CGDirectDisplayID] {
         var n: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &n)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
@@ -71,26 +86,26 @@ final class VirtualScreen {
     }
 
     /// The display for a viewer showing the session on `screen` (pixels, scale in percent);
-    /// without one (older viewers), the requested stream size, else 1920x1080. When the viewer
-    /// explicitly asked for a smaller fixed stream size (`reqW`/`reqH`), fit to it so the GPU
-    /// doesn't render 4K only to downsample to 2K. Supports 60 / 120 / 144 Hz.
+    /// whatever stream size it asked for; without one (older viewers), that size (`reqW`/`reqH`),
+    /// else 1920x1080. Supports 60 / 120 / 144 Hz.
     static func spec(screen: (Int, Int, Int)?, reqW: Int, reqH: Int, fps: Int) -> Spec {
-        var (w, h, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
-        if reqW >= 640, reqH >= 480, (w > reqW || h > reqH) {
-            let k = min(1, Double(reqW) / Double(w), Double(reqH) / Double(h))
-            w = Int((Double(w) * k).rounded())
-            h = Int((Double(h) * k).rounded())
-            scale = max(100, Int((Double(scale) * k).rounded()))
-        }
+        let (sw, sh, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
         // At most 8K; even sizes, so a HiDPI mode is exactly half.
-        let fit = min(1, 7680 / Double(w), 4320 / Double(h))
-        w = max(640, Int(Double(w) * fit)) & ~1
-        h = max(480, Int(Double(h) * fit)) & ~1
+        let fit = min(1, 7680 / Double(sw), 4320 / Double(sh))
+        var w = max(640, Int(Double(sw) * fit)) & ~1
+        let h = max(480, Int(Double(sh) * fit)) & ~1
+        // At 100% (a screen without scaling, or a 超级屏 picked without HiDPI) all the room its
+        // pixels give, if macOS shows that many at 1x: 5120x2000 it does, 4608x2592 and 5120x2160
+        // come up as 1080p (macOS 27.3).
+        let plain = screen != nil && scale <= 100 && w * h <= 5120 * 2000
         // 2x HiDPI for Retina / phone scales (>= 175%, so 2K@150% isn't forced down to 1280x720)
-        // and past 3440x1800 (which macOS won't show at 1x on a virtual display), keeping logical
-        // height usable on ultrawides like 3840x1080.
+        // and past 3440x1800, keeping logical height usable on ultrawides like 3840x1080.
         let hiDPI = (scale >= 175 && w / 2 >= 960 && h / 2 >= 540)
-            || ((w > 3440 || h > 1800) && h / 2 >= 600)
+            || ((w > 3440 || h > 1800) && h / 2 >= 600 && !plain)
+        // A virtual display exactly 3840 or 4096 points wide never comes online (macOS 27.3,
+        // whatever its height, scale and rate); two points less does.
+        let points = hiDPI ? 2 : 1
+        if w == 3840 * points || w == 4096 * points { w -= 2 * points }
         let hz = fps > 120 ? 144 : (fps > 60 ? 120 : 60)
         return Spec(pixelWidth: w, pixelHeight: h, hiDPI: hiDPI, hz: hz)
     }
@@ -135,6 +150,9 @@ final class VirtualScreen {
         queue.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
+    /// A display of its own (超级屏: SuperScreen), not the one sessions share; gone with the object.
+    static func make(_ spec: Spec) -> VirtualScreen? { VirtualScreen(spec) }
+
     private init?(_ spec: Spec) {
         var displayId: CGDirectDisplayID = 0
         var actualHz: UInt32 = 0
@@ -154,6 +172,7 @@ final class VirtualScreen {
         self.id = displayId
         self.requestedSpec = spec
         self.spec = effectiveSpec
+        Self.specsLock.lock(); Self.specs[displayId] = effectiveSpec; Self.specsLock.unlock()
         // It comes online asynchronously.
         let deadline = Date().addingTimeInterval(3)
         while !Self.activeDisplays().contains(id) && Date() < deadline {
@@ -168,6 +187,7 @@ final class VirtualScreen {
     }
 
     deinit {
+        Self.specsLock.lock(); Self.specs[id] = nil; Self.specsLock.unlock()
         uulan_vd_destroy(handle)
     }
 
@@ -192,11 +212,11 @@ final class VirtualScreen {
         return "\(now.pixelWidth)x\(now.pixelHeight) as \(now.width)x\(now.height) \(Int(now.refreshRate))Hz\(main)"
     }
 
-    /// The spec of the display this process made, if `id` is it (for when CoreGraphics doesn't
+    /// The spec of a display this process made, if `id` is one (for when CoreGraphics doesn't
     /// list its mode here).
     static func spec(of id: CGDirectDisplayID) -> Spec? {
-        lock.lock()
-        defer { lock.unlock() }
-        return current.flatMap { $0.id == id ? $0.spec : nil }
+        specsLock.lock()
+        defer { specsLock.unlock() }
+        return specs[id]
     }
 }

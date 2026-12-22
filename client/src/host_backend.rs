@@ -4,10 +4,11 @@
 //! host takes port / password / on-off from the config.json the UI saves, and reports the
 //! current viewer in service-status.json, which this polls.
 
+use crate::host::vdisplay::Status;
 use crate::host::{self, service, HostOptions, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type StatusFn = Box<dyn Fn(Option<String>) + Send + Sync>;
 
@@ -17,6 +18,16 @@ pub struct WinHost {
     server: Mutex<Option<Arc<Server>>>,
     /// Service mode: where the status poller reports (set once it runs).
     service_status: Arc<Mutex<Option<StatusFn>>>,
+}
+
+/// vdisplay::status, looked up every few seconds at most: the UI asks whenever it draws.
+fn virtual_monitor() -> Status {
+    static LAST: Mutex<Option<(Instant, Status)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, s)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(3)) {
+        return s.clone();
+    }
+    last.insert((Instant::now(), host::vdisplay::status())).1.clone()
 }
 
 fn app_dir() -> Option<PathBuf> {
@@ -117,15 +128,29 @@ impl uulan_ui::HostBackend for WinHost {
                      锁屏、登录界面和 UAC 授权弹窗出现时，对方也看不到。点下面的按钮装上系统服务就好，\
                      或者退出 uulan 后右键它选「以管理员身份运行」。",
         });
-        vec![uulan_ui::Permission {
+        let mut list = vec![uulan_ui::Permission {
             name: "锁屏和 UAC 弹窗（系统服务）",
             granted: current,
             required: false,
-            hint,
+            hint: hint.into(),
             action: if state.is_some() { "更新服务" } else { "安装服务" },
             done: "已安装",
             warning,
-        }]
+        }];
+        // Installed along with the service, which goes without it if that fails.
+        if state.is_some() {
+            let status = virtual_monitor();
+            list.push(uulan_ui::Permission {
+                name: "熄屏、超级屏和没接显示器时（虚拟显示器）",
+                granted: !matches!(status, Status::Missing(_)),
+                required: false,
+                done: if matches!(status, Status::Borrowed) { "借用别的程序装的" } else { "已安装" },
+                hint: if let Status::Missing(why) = status { format!("用不了：{why}").into() } else { "".into() },
+                action: "重新安装",
+                warning: None,
+            });
+        }
+        list
     }
 
     fn autostart(&self) -> Option<bool> {
@@ -136,8 +161,8 @@ impl uulan_ui::HostBackend for WinHost {
         crate::autostart::set(on)
     }
 
-    /// Installs the service (UAC prompt), then starts the app again: the system host needs the
-    /// port this app is listening on.
+    /// Installs the service and the virtual monitor's driver (UAC prompt), then starts the app again:
+    /// the system host needs the port this app is listening on.
     fn open_permission_settings(&self, _index: usize) {
         let _ = std::thread::Builder::new().name("install-service".into()).spawn(|| {
             if service::install_elevated() {

@@ -67,9 +67,9 @@ uint16_t uulan_key_from_mac(uint16_t keycode);
 /// A character typed on a soft keyboard (US layout); `shift` (may be NULL) says if it needs Shift:
 uint16_t uulan_key_for_char(uint32_t ch, bool *shift);
 
-/// 超级屏's sizes as JSON [{index, label, width, height, scale}] (0 x 0: this viewer's own screen).
-/// Free with uulan_free_string.
-char *uulan_mobile_super_screens(void);
+/// 超级屏's sizes for a host with this OS as JSON [{index, label, width, height, scale}] (0 x 0: this
+/// viewer's own screen; not every index is there). Free with uulan_free_string.
+char *uulan_mobile_super_screens(uint8_t host_os);
 
 /// Returns key combos for `host_os` (0=Mac, 1=Windows) as JSON array:
 /// [{index, label, keys, scancodes: [u16...]}]. Free with uulan_free_string.
@@ -119,7 +119,8 @@ bool uulan_net_is_paste(const UulanNet *h, uint16_t scancode);
 void uulan_net_mouse_move(const UulanNet *h, uint16_t x, uint16_t y);
 void uulan_net_mouse_relative(const UulanNet *h, int32_t dx, int32_t dy);
 void uulan_net_mouse_button(const UulanNet *h, uint8_t button, bool down, uint16_t x, uint16_t y, bool here);
-void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy);
+/// `flags`: the Scroll message's (1 = continuous: trackpad, touch; 2 = coasting on after the fingers).
+void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy, uint8_t flags);
 void uulan_net_release_all(const UulanNet *h);
 void uulan_net_clipboard(const UulanNet *h, const char *text);
 void uulan_net_clipboard_files(const UulanNet *h, const char *clip_json);
@@ -129,8 +130,8 @@ void uulan_net_visible(const UulanNet *h, bool visible);
 void uulan_net_privacy(const UulanNet *h, bool on); // older apps: the black cover or off
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY.
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
-/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
-/// scale in percent) instead of this viewer's screen.
+/// 超级屏: mode 2 with the size of the virtual monitor the host's windows gather on (pixels,
+/// scale in percent; 0 x 0: this viewer's screen).
 void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
 /// Picks 超级屏 size `index` of uulan_mobile_super_screens (picked again: off). Returns the note to
 /// show (free with uulan_free_string).

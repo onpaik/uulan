@@ -63,12 +63,14 @@ usage: uulan                      open the main window
 
   --port N            control port on the host (default 47800; UDP uses N+1)
   --password PW       host password (default: the one saved by the launcher)
-  --res R             native | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
+  --res R             at most: native (no limit) | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
   --width W --height H
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|hevc-regions
+  --codec auto|h264|hevc
+                      with -plain, -regions or -regions-444 after it (hevc-regions): whole
+                      pictures only, region updates (of a Mac host), these in 4:4:4
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -97,6 +99,7 @@ usage: uulan                      open the main window
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
+       uulan --decode-test FILE.h264 --size WxH
                       decode an HEVC file with Media Foundation and with the built-in
                       D3D11VA decoder, compare the pictures and the decode times
        uulan --selftest [SECONDS]
@@ -152,7 +155,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--port" => port = val("--port")?.parse()?,
             "--password" => password = Some(val("--password")?),
             "--res" => {
-                s.resolution = match val("--res")?.to_ascii_lowercase().as_str() {
+                s.max_resolution = match val("--res")?.to_ascii_lowercase().as_str() {
                     "native" | "原生" => Resolution::Native,
                     "4k" | "2160p" | "2160" => Resolution::R2160,
                     "1944p" | "1944" => Resolution::R1944,
@@ -168,17 +171,19 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--fps" => s.fps = val("--fps")?.parse()?,
             "--bitrate" => bitrate = Some(val("--bitrate")?.parse::<u32>()?),
             "--codec" => {
-                s.codec = match val("--codec")?.to_ascii_lowercase().as_str() {
+                let v = val("--codec")?.to_ascii_lowercase();
+                let (codec, rest) = v.split_once('-').unwrap_or((&v, ""));
+                s.codec = match codec {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
-                    // HEVC region updates (a Windows viewer of a Mac host).
-                    "hevc-regions" => {
-                        s.hevc_regions = true;
-                        s.chroma_444 = false;
-                        CodecPref::Hevc
-                    }
-                    c => bail!("unknown codec {c}"),
+                    _ => bail!("unknown codec {v}"),
+                };
+                match rest {
+                    "" => {}
+                    "plain" => s.regions = false,
+                    "regions" | "regions-444" => (s.regions, s.chroma_444) = (true, rest == "regions-444"),
+                    _ => bail!("unknown codec {v}"),
                 }
             }
             "--display" => display = Some(val("--display")?.parse::<u32>()?),
@@ -235,6 +240,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             password,
             display_id: display.or(saved.map(|h| h.display_id)).unwrap_or(0),
             native: None,
+            host_os: None,
             settings: s,
             adb_forward,
             hevc_available: hevc_available(),
@@ -268,6 +274,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
     #[cfg(target_os = "macos")]
     let selftest = args.first().is_some_and(|a| a == "--selftest");
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|a| a == "--host-probe") {
+        return mac::host_probe();
+    }
     #[cfg(target_os = "macos")]
     mac::init(selftest);
     #[cfg(target_os = "macos")]
@@ -523,14 +533,14 @@ fn run_cli(cli: Cli) -> Result<()> {
         let r = &cli.req;
         let mut p = r.params(false);
         // Takes region packets to count (and dump) them; nothing is shown.
-        p.regions = r.settings.hevc_regions && p.hevc;
+        p.regions = r.settings.regions;
         let client = net::connect(&r.addr, r.port, &p)?;
         client.signal_video_ready();
         let i = &client.info;
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            if i.regions { "HEVC regions" } else if i.hevc { "HEVC" } else { "H.264" },
+            net::stream_name(i.hevc, i.chroma_444, i.regions),
             i.width,
             i.height,
             i.fps,

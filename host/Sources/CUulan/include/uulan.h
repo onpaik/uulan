@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 typedef struct UulanNet UulanNet;
+typedef struct UulanWork UulanWork;
 
 enum {
     UULAN_EV_CURSOR_SHAPE = 1,  // a=id b=hot_x c=hot_y d=w e=h, data = straight-alpha BGRA
@@ -34,7 +35,8 @@ void uulan_free_string(char *s);
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
-/// screen_scale}. NULL on failure, reason in *err.
+/// screen_scale, regions (ask for region updates), decodes_444 (this viewer decodes HEVC
+/// 4:4:4)}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
 char *uulan_net_info(const UulanNet *h);
@@ -53,7 +55,8 @@ bool uulan_net_is_paste(const UulanNet *h, uint16_t scancode);
 void uulan_net_mouse_move(const UulanNet *h, uint16_t x, uint16_t y);
 void uulan_net_mouse_relative(const UulanNet *h, int32_t dx, int32_t dy);
 void uulan_net_mouse_button(const UulanNet *h, uint8_t button, bool down, uint16_t x, uint16_t y, bool here);
-void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy);
+/// `flags`: the Scroll message's (1 = continuous: trackpad, touch; 2 = coasting on after the fingers).
+void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy, uint8_t flags);
 void uulan_net_release_all(const UulanNet *h);
 void uulan_net_clipboard(const UulanNet *h, const char *text);
 /// Announces copied files on the viewer's clipboard to the host (JSON {id, label, files, total,
@@ -67,8 +70,8 @@ void uulan_net_privacy(const UulanNet *h, bool on);
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY
 /// (a = state, data = what to tell the user).
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
-/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
-/// scale in percent) instead of this viewer's screen.
+/// 超级屏: mode 2 with the size of the virtual monitor the host's windows gather on (pixels,
+/// scale in percent; 0 x 0: this viewer's screen).
 void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
 /// Picks 超级屏 size `index` of the shared list (again: off); the note to show (free with
 /// uulan_free_string).
@@ -83,6 +86,35 @@ char *uulan_set_privacy_image(const uint8_t *data, size_t len);
 bool uulan_has_privacy_image(void);
 void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
+
+/// Region updates (crates/core/src/regions.rs; composed by the Mac viewer, ViewerRegions.swift).
+/// A block: from (src_x, src_y) of its picture to x, y, w, h of the canvas.
+typedef struct {
+    uint16_t src_x, src_y, x, y, w, h;
+} UulanRegionMove;
+
+/// A region packet as read by uulan_region_decode. The pictures are byte ranges of the packet.
+typedef struct {
+    uint32_t base;
+    uint8_t route;          // 2 moves only, 3 atlas, 4 masked (whole-size picture), 5 inline
+    bool packed_444;        // the pictures have full chroma
+    bool intra;
+    bool second_intra;
+    uint16_t atlas_w, atlas_h;    // route 3: the first picture's size
+    uint16_t second_w, second_h;  // 0: no second atlas
+    uint32_t data_off, data_len, second_off, second_len;
+    uint32_t n_moves, n_copies;
+    uint32_t first_copies;  // copies from the first picture; the rest from the second
+} UulanRegionUpdate;
+
+/// Reads region packet `bytes` (frame `id`, canvas w x h) into *out, its moves and copies into the
+/// arrays (room for `cap` each; 8192 is the most). False if it isn't a valid one.
+bool uulan_region_decode(const uint8_t *bytes, size_t len, uint32_t w, uint32_t h, uint32_t id,
+                         UulanRegionUpdate *out, UulanRegionMove *moves, UulanRegionMove *copies, size_t cap);
+/// The NV12 picture of an inline packet's data for a w x h canvas: *out_w x *out_h luma bytes,
+/// then the chroma rows, into `out` (room for `cap` bytes). False if invalid.
+bool uulan_region_inline(const uint8_t *data, size_t len, uint16_t w, uint16_t h, bool packed_444,
+                         uint8_t *out, size_t cap, uint16_t *out_w, uint16_t *out_h);
 
 /// Decodes a T_CLIPBOARD format-1 payload (bytes after format byte 1) into clip JSON
 /// {id, label, files, total, tops: [[name, is_dir]]}, or NULL if invalid. Free with uulan_free_string.
@@ -146,9 +178,10 @@ void uulan_clip_remote(uint64_t h, uint8_t kind, const uint8_t *png, size_t len)
 
 /// The engine's clock in microseconds: Swift converts its timestamps to it.
 uint64_t uulan_hs_now_us(void);
-/// While ls_hs_video_start runs, once the display's size is known: out[6] = base w, h, stream w,
-/// h, fps, kbps. False if the session is gone.
-bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, uint32_t *out);
+/// Once a display's size is known: out[6] = base w, h, stream w, h, fps, kbps; `full`: the
+/// display's own size whatever resolution the viewer asked for (a virtual display, made for its
+/// screen). False if the session is gone.
+bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, bool full, uint32_t *out);
 /// One encoded access unit (timestamps in uulan_hs_now_us time, 0 unknown).
 void uulan_hs_frame(uint64_t id, const uint8_t *data, size_t len, bool key, uint64_t capture_us,
                     uint64_t encode_done_us, uint32_t frame_id);
@@ -158,49 +191,88 @@ void uulan_hs_audio(uint64_t id, const int16_t *pcm, size_t samples, uint8_t cha
 /// How long the video waiting to be sent takes at the pacing rate.
 uint64_t uulan_hs_backlog_us(uint64_t id);
 
-// HEVC region updates (UulanMac/RegionEncoder.swift): the engine decides what each capture
+// Region updates (UulanMac/RegionEncoder.swift): the engine decides what each capture
 // becomes; Swift keeps the captures and the VideoToolbox encoders.
 
-/// An NV12 picture's planes (a locked CVPixelBuffer).
+/// An NV12 or 444v picture's planes (a locked CVPixelBuffer).
 typedef struct {
     uint8_t *y;
     size_t y_stride;
     uint8_t *uv;
     size_t uv_stride;
-} UulanNv12;
-/// What the capture `cur` (w×h) becomes, against `prev` (the capture sent last; NULL none);
-/// `busy`: full-size pictures are still being encoded. 0: nothing to send; 1: a packet went out as
-/// frame `frame_id`; 2: encode, out[10] = atlas w, h (0: the whole capture with the full-size
-/// encoder), kbps, IDR, up to two atlas sizes to close first (w, h; 0 none), the atlas picture's
-/// QP (0: the encoder's rate control at kbps), then whether to call uulan_hs_region_estimate once
-/// the picture is with the encoder; 3: finish the pictures in flight first, then ask again.
-uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
-                             bool force_key, uint32_t kbps, uint64_t capture_us, uint32_t frame_id, bool busy,
-                             uint32_t *out);
+    bool chroma_444;
+} UulanBiPlanar;
+/// Compare cur with the newest submitted source (prev, NULL if none). One thread plans.
+/// Output callbacks may run during comparison. Finish at most two jobs in submission order.
+/// 0: nothing to send; 1: a packet went out as frame_id; 2: encode, out[14] = atlas w, h
+/// (0: full-size encoder), kbps, IDR, two atlas sizes the viewer lets go of (w, h; 0 none;
+/// their encoders may stay open: the next picture of one is an IDR), atlas QP
+/// (0: rate control), flags (bit 0: call uulan_hs_region_estimate, bit 1: a picture of plain video), second atlas w, h, kbps, IDR (w = 0 if absent);
+/// 3: wait for the oldest job and retry;
+/// 4: lock the pictures and retry with planes; 5: a queued move/inline packet, finish with
+/// an empty access unit when it reaches the front.
+uint8_t uulan_hs_region_plan(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h,
+                             bool force_key, uint32_t kbps, uint32_t fps, uint32_t offered,
+                             uint64_t capture_us, uint32_t frame_id, uint32_t *out);
+/// A capture came (handed to the encoder thread).
+void uulan_hs_region_arrived(uint64_t id);
+/// When to plan the next capture while a picture of `pixels` in `pictures` (2: dual atlas), submitted
+/// at `submit_us`, is being encoded; `next_region`: the next is likely a region update; `backlog_us`:
+/// what waits to be sent, in time. 0: now; > 0: in that many µs; -1: once that picture is done.
+/// Times on Swift's clock.
+int64_t uulan_hs_region_admit(uint64_t id, uint64_t pixels, uint32_t pictures, uint64_t submit_us, bool next_region,
+                              uint64_t now_us, uint32_t fps, uint64_t backlog_us);
+/// A picture came out of its encoder (not a ready packet): returns how long the hardware took (µs,
+/// without the wait behind an earlier picture); `mpps`: what it is estimated to sustain. `region`: a
+/// compared and packed picture, prepared in `prepare_us`. Times on Swift's clock.
+uint64_t uulan_hs_region_observe(uint64_t id, uint64_t pixels, uint32_t pictures, uint64_t prepare_us, uint64_t submit_us,
+                                 uint64_t done_us, bool key, bool region, uint32_t fps, uint32_t *mpps);
+/// The calling thread works in short bursts that the stream waits for: told of each and of when it
+/// has to be done, the system doesn't clock the cores and memory down in between. NULL (all take it)
+/// if that can't be. A handle stays on the thread it was made on.
+UulanWork *uulan_work_join(void);
+void uulan_work_begin(UulanWork *work, uint64_t us);
+void uulan_work_end(UulanWork *work);
+void uulan_work_leave(UulanWork *work);
+/// The atlas sizes to open encoders of ahead, smallest first: out[16] = w, h each; returns how many.
+uint32_t uulan_hs_region_atlases(uint64_t id, uint16_t w, uint16_t h, uint32_t *out);
+/// The atlas encoders are being opened (false, as at first), or open: until then changes go as
+/// plain pictures.
+void uulan_hs_region_ready(uint64_t id, bool ready);
 /// Blocks the viewer got blurred (atlas pictures at a high QP, masked pictures) that have stopped
 /// changing, sent again sharp from `cur` (the capture sent last): returns and does as
 /// uulan_hs_region_plan (its packet or picture carries no capture: now is its capture time).
-uint8_t uulan_hs_region_refine(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, uint32_t kbps,
-                               uint32_t frame_id, bool busy, uint32_t *out);
-/// When to call uulan_hs_region_refine next: µs from now; 0: nothing is blurred.
-uint64_t uulan_hs_region_refine_due(uint64_t id);
+uint8_t uulan_hs_region_refine(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, uint32_t kbps,
+                               uint32_t frame_id, uint32_t *out);
+/// With no picture being encoded: 0 to call uulan_hs_region_refine now; otherwise ask again within that
+/// many µs, UINT64_MAX: nothing is blurred. `pending`: a capture is waiting; `backlogged`: the link is
+/// behind.
+uint64_t uulan_hs_region_refine_poll(uint64_t id, bool pending, bool backlogged);
+/// A refinement's picture came out of its encoder `took_us` after the refinement started.
+void uulan_hs_region_refined(uint64_t id, uint64_t took_us);
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev` (the
 /// capture before it), for what region updates would have sent instead.
-void uulan_hs_region_estimate(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h);
-/// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
-bool uulan_hs_region_pack(uint64_t id, const UulanNv12 *cur, uint16_t w, uint16_t h, const UulanNv12 *atlas);
+void uulan_hs_region_estimate(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h);
+/// What the newest job sends of `cur`, as the NV12 picture its encoder takes: the changed blocks in an
+/// atlas (`second`: the second one's) of the planned size, or all of a 4:4:4 capture.
+bool uulan_hs_region_pack(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, const UulanBiPlanar *out, bool second);
 /// The atlas encoder couldn't be opened or packed: encode the whole capture with the full-size
 /// encoder instead; out[2] = IDR, kbps.
 bool uulan_hs_region_unavailable(uint64_t id, uint32_t *out);
-/// The oldest picture being encoded failed (its encoder starts over with an IDR).
+/// Discard all pending jobs and reset the reference chain. The next picture is a full IDR.
 void uulan_hs_region_failed(uint64_t id);
 /// The oldest picture being encoded, its access unit: true if it went out as frame `frame_id`.
-bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key, uint64_t capture_us,
+bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key,
+                            const uint8_t *au2, size_t len2, bool key2, uint64_t capture_us,
                             uint64_t encode_done_us, uint32_t frame_id);
 
 /// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it
 /// is 4:4:4 (the viewer hears the new size first).
 void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);
+/// The stream moves to another display (超级屏, or back), before the new encoder takes a frame:
+/// its first frame id, the display's pixels, the stream's size and whether it is 4:4:4.
+void uulan_hs_switched(uint64_t id, uint32_t first_id, uint32_t native_w, uint32_t native_h, uint32_t w, uint32_t h,
+                       bool chroma_444);
 /// A message to the viewer on the control connection (pointer shapes).
 void uulan_hs_send(uint64_t id, uint8_t type, const uint8_t *data, size_t len);
 /// A keyframe for the viewer (throttled).

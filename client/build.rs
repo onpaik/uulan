@@ -32,26 +32,26 @@ fn main() {
     };
 
     // Always an optimized Swift build: the host's packetizer / pacing run in it.
-    let status = Command::new("swift")
-        .args(["build", "-c", "release", "--arch", swift_arch, "--product", "UulanMac", "--package-path"])
-        .arg(&pkg)
-        // cargo's own variables confuse swift's clang invocations.
-        .env_remove("CC")
-        .env_remove("CFLAGS")
-        .env_remove("SDKROOT")
+    // 构建和查询产物目录使用同一组参数，交叉编译时隔离不同架构的缓存。
+    let swift_build = || {
+        let mut cmd = Command::new("swift");
+        cmd.args(["build", "-c", "release", "--arch", swift_arch, "--package-path"])
+            .arg(&pkg)
+            .env_remove("CC")
+            .env_remove("CFLAGS")
+            .env_remove("SDKROOT");
+        if std::env::var("HOST").ok() != std::env::var("TARGET").ok() {
+            cmd.arg("--scratch-path").arg(pkg.join(".build").join(format!("for-{swift_arch}")));
+        }
+        cmd
+    };
+    let status = swift_build()
+        .args(["--product", "UulanMac"])
         .status()
-        .expect("running `swift build` (Xcode or the Command Line Tools must be installed)");
+        .expect("running swift build");
     assert!(status.success(), "swift build failed");
 
-    // 通过 `--show-bin-path` 动态获取各版本 SwiftPM 的真实输出目录（兼容 Swift 5.x 与 Xcode 27+）
-    let bin_out = Command::new("swift")
-        .args(["build", "-c", "release", "--arch", swift_arch, "--show-bin-path", "--package-path"])
-        .arg(&pkg)
-        .env_remove("CC")
-        .env_remove("CFLAGS")
-        .env_remove("SDKROOT")
-        .output()
-        .expect("running `swift build --show-bin-path`");
+    let bin_out = swift_build().arg("--show-bin-path").output().expect("running swift build --show-bin-path");
     assert!(bin_out.status.success(), "swift build --show-bin-path failed");
     let bin_dir = String::from_utf8(bin_out.stdout)
         .expect("swift bin path utf-8")
@@ -78,9 +78,12 @@ fn main() {
     for f in [
         "AppKit",
         "AVFoundation",
+        "CoreAudio",
         "CoreMedia",
         "CoreVideo",
         "IOKit",
+        "IOSurface",
+        "Metal",
         "ScreenCaptureKit",
         "ServiceManagement",
         "SystemConfiguration",
